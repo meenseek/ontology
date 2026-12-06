@@ -17,7 +17,9 @@ class BrainWrapperTests(unittest.TestCase):
         (self.root / "scripts").mkdir()
         (self.root / "target/debug").mkdir(parents=True)
         self.wrapper = self.root / "scripts/brain.sh"
-        shutil.copyfile(Path(__file__).resolve().parents[1] / "scripts/brain.sh", self.wrapper)
+        scripts = Path(__file__).resolve().parents[1] / "scripts"
+        for filename in ("brain.sh", "local-db-env.sh"):
+            shutil.copyfile(scripts / filename, self.wrapper.with_name(filename))
         self.receipt = self.root / "cli-receipt.json"
         self.startup = self.root / "startup-called"
         cli = self.root / "target/debug/ontology"

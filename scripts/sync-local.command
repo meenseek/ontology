@@ -25,18 +25,6 @@ if [[ ! -f sync.local.json ]]; then
   exit 1
 fi
 
-# sync-once initializes the DB, so refuse schema drift before launching it.
-python3 scripts/connection.py check --target database
 cargo build --locked --offline --quiet
-
-unset DATABASE_URL ONTOLOGY_DB_PASSWORD ONTOLOGY_SYNC_CONFIG
-set -a
-source .env >/dev/null 2>&1
-set +a
-if [[ ! "${ONTOLOGY_DB_PASSWORD:-}" =~ ^[A-Za-z0-9_-]{16,128}$ ]]; then
-  echo '기존 DB 비밀번호 설정을 확인하세요.' >&2
-  exit 1
-fi
-export DATABASE_URL="postgresql://ontology:${ONTOLOGY_DB_PASSWORD}@127.0.0.1:55432/ontology"
-export ONTOLOGY_SYNC_CONFIG="$root/sync.local.json"
-target/debug/ontology sync-once
+# The connection tool hands the same checked environment to sync-once.
+python3 scripts/connection.py sync-once

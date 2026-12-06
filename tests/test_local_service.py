@@ -58,6 +58,7 @@ class InstallTests(unittest.TestCase):
         (root / "web/dist/index.html").write_text("app")
         (root / "scripts").mkdir()
         (root / "scripts/serve-local.sh").write_text("exec ontology")
+        (root / "scripts/local-db-env.sh").write_text("# fixture settings loader\n")
         (root / ".env").write_text("ONTOLOGY_DB_PASSWORD=fixture")
         self.runtime = base / "support/ontology"
         self.runtime.mkdir(parents=True)
@@ -146,7 +147,8 @@ class InstallTests(unittest.TestCase):
         state = subprocess.CompletedProcess([], 0, b"\n\tstate = running\n\tpid = 123\n")
         with patch.object(service, "launchctl", return_value=state), patch.object(service, "app_ready", return_value=True):
             self.assertEqual(service.status(), 0)
-            for relative in ("target/debug/ontology", "scripts/serve-local.sh", "web/dist/index.html"):
+            for relative in ("target/debug/ontology", "scripts/serve-local.sh", "scripts/local-db-env.sh",
+                             ".env", "web/dist/index.html"):
                 with self.subTest(relative=relative):
                     path = self.runtime / relative
                     original = path.read_bytes()

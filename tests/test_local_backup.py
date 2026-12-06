@@ -195,6 +195,7 @@ class BackupTests(unittest.TestCase):
         launcher.parent.joinpath("scripts").mkdir()
         launcher = launcher.parent / "scripts" / launcher.name
         shutil.copyfile(script, launcher)
+        shutil.copyfile(script.with_name("local-db-env.sh"), launcher.with_name("local-db-env.sh"))
         env_file = self.base / ".env"
         route = "postgresql://ontology:synthetic_secret@127.0.0.1:55432/ontology_migrated"
         env_file.write_text(f"DATABASE_URL={shlex.quote(route)}\n")

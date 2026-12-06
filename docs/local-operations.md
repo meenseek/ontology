@@ -16,6 +16,8 @@
 
 앱 루트에서 기존 DB와 비밀번호가 일치하는 로컬 `.env`를 사용한다. `ONTOLOGY_DB_PASSWORD`는 영문 대소문자·숫자·`_`·`-`로 된 16~128자다. `.env`는 Git에 넣지 않는다.
 
+마이그레이션 등으로 운영 DB 이름이 바뀌면 `.env`의 `DATABASE_URL`에 현재 연결 주소를 둔다. CLI, 개발 서버, 연결 점검·복구, 자료 갱신과 백업은 이 주소를 사용한다. `python3 scripts/connection.py database-name`은 비밀번호 없이 대상 이름만 보여 준다. 비밀번호만 설정한 기본 설치의 초기 DB 이름은 `ontology`다.
+
 ### 기존 DB 업그레이드
 
 기존 DB를 사용하는 버전 업그레이드에서는 새 서버를 시작하기 전에 다음 순서를 따른다.
@@ -26,10 +28,10 @@
 
 ```bash
 cd "$HOME/Desktop/ontology"
-set -a
-source .env
-set +a
-export DATABASE_URL="postgresql://ontology:${ONTOLOGY_DB_PASSWORD}@127.0.0.1:55432/ontology"
+unset DATABASE_URL
+source scripts/local-db-env.sh
+read_local_db_settings .env
+resolve_local_database
 cargo run --locked -- init
 ```
 
@@ -65,7 +67,7 @@ pnpm run dev
 한 번 실행한다. Compose는 볼륨을 자동 생성하지 않는다. 이전 이름의 볼륨이나 기존 DB가
 있으면 빈 볼륨을 만들지 말고 [이전 설치 이름에서 데이터 옮기기](#이전-설치-이름에서-데이터-옮기기)에 따라 데이터를 먼저 옮긴다.
 
-`pnpm run dev`는 기존 로컬 `.env`의 DB 비밀번호를 읽어 PostgreSQL **18.4**를 `127.0.0.1:55432`에 시작하고, 웹 의존성 설치와 번들 생성 뒤 [개발용 앱](http://127.0.0.1:47832)을 실행한다. 설치된 온톨로지 자동 실행의 `47831` 포트와 충돌하지 않도록 개발용 기본 포트는 `47832`다. 터미널은 서버가 실행되는 동안 사용 중이다. DB 이름과 사용자, 실행 파일·폴더·원격 저장소, Compose 프로젝트와 영구 볼륨 이름은 `ontology`를 사용한다. 영구 볼륨 이름은 `ontology-data`다.
+`pnpm run dev`는 기존 로컬 `.env`의 DB 비밀번호를 읽어 PostgreSQL **18.4**를 `127.0.0.1:55432`에 시작하고, 웹 의존성 설치와 번들 생성 뒤 [개발용 앱](http://127.0.0.1:47832)을 실행한다. 설치된 온톨로지 자동 실행의 `47831` 포트와 충돌하지 않도록 개발용 기본 포트는 `47832`다. 터미널은 서버가 실행되는 동안 사용 중이다. DB 사용자, 실행 파일·폴더·원격 저장소, Compose 프로젝트 이름은 `ontology`이며 영구 볼륨 이름은 `ontology-data`다.
 
 같은 볼륨을 다시 사용할 때는 **같은 비밀번호**가 필요하다. `.env`나 컨테이너 환경변수에 새 비밀번호를 넣어도 기존 DB 비밀번호는 바뀌지 않는다. 기존 볼륨이 있는데 `.env`를 잃었다면 새 비밀번호를 생성하지 말고 기존 값을 복구한다.
 
@@ -359,7 +361,7 @@ Native 저장소의 원문 상세는 같은 읽기·편집 컴포넌트를 사�
 
 기억 상세의 분류가 대기·처리 중이면 `/api/grouping/events`의 변경 알림을 받을 때만 상세를 다시 읽는다. 연결·재연결 때는 놓친 변경을 한 번 확인하고, 변경이 없는 동안 주기적으로 조회하지 않는다. 기존 분류 작업자의 PostgreSQL 알림 연결을 공유하며 탭마다 DB 연결을 만들지 않는다. 화면·브라우저 탭이 숨겨지거나 편집을 시작하면 구독과 진행 중 조회를 취소한다. 편집 초안을 유지하며, 화면 복귀·편집 종료 후에도 분류가 진행 중이면 다시 알림을 기다린다. 상세 조회의 일시적인 실패에만 5초 뒤 재시도하며, 권한 소실·자료 부재 등 영구적인 실패에는 구독을 종료한다. 전송 연결 복구는 브라우저의 EventSource가 담당한다. 세션 만료와 서버 종료는 알림 연결도 닫는다.
 
-에이전트나 터미널에서는 `bash scripts/brain.sh`에 JSON 객체 하나를 표준 입력으로 보낸다. 실행 중인 DB가 필요하며 HTTP 서버는 없어도 된다. 스크립트는 앱 루트로 이동하고, 명시한 `DATABASE_URL`이 없으면 신뢰하는 기존 로컬 `.env`의 `ONTOLOGY_DB_PASSWORD`로 DB 주소를 만든다. 비밀번호를 출력하거나 공유하지 않는다. `ontology` 실행 파일을 사용하며 기본 subcommand는 `brain`이다. `context`와 `harness`를 지정하면 그 argv·stdin·종료 코드를 그대로 전달한다. Brain 응답은 JSON이고 오류 시 종료 코드는 0이 아니다.
+에이전트나 터미널에서는 `bash scripts/brain.sh`에 JSON 객체 하나를 표준 입력으로 보낸다. 실행 중인 DB가 필요하며 HTTP 서버는 없어도 된다. 스크립트는 앱 루트로 이동해 호출 환경에 명시된 `DATABASE_URL`, 신뢰하는 로컬 `.env`의 `DATABASE_URL`, 비밀번호만 설정한 기본 설치 주소 순으로 선택한다. `ontology` 실행 파일을 사용하며 기본 subcommand는 `brain`이다. `context`와 `harness`를 지정하면 그 argv·stdin·종료 코드를 그대로 전달한다. Brain 응답은 JSON이고 오류 시 종료 코드는 0이 아니다.
 
 아래 내용은 **바꿔 쓸 예시**다. 실행하면 지정된 DB에 실제로 저장된다. 작은따옴표를 붙인 heredoc으로 JSON을 전달해 본문에 셸 변수나 명령 치환이 적용되지 않게 한다.
 
@@ -481,10 +483,10 @@ native 원문 삭제는 그 원문을 복사한 근거와 처리 이력을 제�
 
 ```bash
 cd "$HOME/Desktop/ontology"
-set -a
-source .env
-set +a
-export DATABASE_URL="postgresql://ontology:${ONTOLOGY_DB_PASSWORD}@127.0.0.1:55432/ontology"
+unset DATABASE_URL
+source scripts/local-db-env.sh
+read_local_db_settings .env
+resolve_local_database
 export ONTOLOGY_ALLOWED_REPOSITORIES="/absolute/path/to/source-repository"
 cargo run --locked -- import \
   --repo /absolute/path/to/source-repository \
@@ -1126,8 +1128,8 @@ bash scripts/brain.sh context edit \
 자동 갱신은 `ONTOLOGY_SYNC_CONFIG`를 설정해야 켜진다. 추적되는 형식 예시는 `sync.example.json`이며 실제 설정 파일 `sync.local.json`은 Git에서 제외된다. 아래 JSON은 앱 조회용 세 경로의 설정 예시다. `<기존 목적 문서의 정확한 상대 경로>.md`를 실제 native 원문의 상대 경로로 바꾸고, 설정된 native store identity를 확인한 뒤 앱 루트의 `sync.local.json`에 저장한다. 경로를 바꾼 뒤 정확히 세 경로만 갱신한다.
 
 온톨로지 자동 실행을 사용하는 Mac에서는 Desktop의 `온톨로지 자료 갱신.command`를 열면
-현재 `sync.local.json`에 지정된 원문을 한 번 갱신한다. 이 명령은 기존 DB와 현재
-schema를 먼저 확인하고 Rust 실행 파일을 오프라인으로 빌드한다. 앱 서비스는 계속
+현재 `sync.local.json`에 지정된 원문을 한 번 갱신한다. 이 명령은 Rust 실행 파일을 오프라인으로
+빌드하고, DB와 현재 schema를 확인할 때 사용한 연결 환경을 갱신 실행에 그대로 전달한다. 앱 서비스는 계속
 실행된다. 바로 가기가 없다면 저장소에서 다음을 한 번 실행한다.
 
 ```bash
@@ -1161,12 +1163,8 @@ ln -s "$PWD/scripts/sync-local.command" "$HOME/Desktop/온톨로지 자료 갱�
 
 ```bash
 cd "$HOME/Desktop/ontology"
-set -a
-source .env
-set +a
-export DATABASE_URL="postgresql://ontology:${ONTOLOGY_DB_PASSWORD}@127.0.0.1:55432/ontology"
-export ONTOLOGY_SYNC_CONFIG="$PWD/sync.local.json"
-cargo run --locked -- sync-once && bash scripts/dev.sh
+cargo build --locked --offline
+python3 scripts/connection.py sync-once && ONTOLOGY_SYNC_CONFIG="$PWD/sync.local.json" bash scripts/dev.sh
 ```
 
 이 설정 자체가 자동 갱신의 유일한 허용 목록이다. 수동 Git 가져오기의 `ONTOLOGY_ALLOWED_REPOSITORIES`는 수동 명령에 필요하며 자동 갱신에는 쓰지 않는다. Context 항목은 `kind`, `store_id`, `context_scope`, `scope`, `paths`로 지정한다. 디렉터리·와일드카드로 파일을 열거하거나 원격 저장소를 가져오지 않는다. Git은 매번 지정한 로컬 `ref`를 전체 커밋으로 확정하며 미커밋 텍스트는 읽지 않는다. 따라서 위 `HEAD` 설정은 초기 고정 커밋 이후의 로컬 커밋도 반영한다. Context는 해당 store와 정확한 scoped native source를 읽는다.
@@ -1296,16 +1294,18 @@ Pending native 효과는 대응하는 Core journals·attempts·heads와 함께 c
 cd "$HOME/Desktop/ontology"
 bash <<'BASH'
 set -euo pipefail
-set -a
-source .env
-set +a
+unset DATABASE_URL ONTOLOGY_DB_PASSWORD
+source scripts/local-db-env.sh
+read_local_db_settings .env
+resolve_local_database
+database="$(PYTHONPATH=scripts python3 -B -c 'import os; from connection import local_database; print(local_database(os.environ)[0])')"
 umask 077
 mkdir -p backups
 backup="$PWD/backups/ontology-$(date +%Y%m%d-%H%M%S)-${RANDOM}.dump"
 restore_db="ontology_restore_$(date +%Y%m%d%H%M%S)_${RANDOM}"
 printf '백업: %s\n임시 복원 DB: %s\n' "$backup" "$restore_db"
 
-docker compose exec -T postgres pg_dump -U ontology -d ontology --format=custom > "$backup"
+docker compose exec -T postgres pg_dump -U ontology -d "$database" --format=custom > "$backup"
 docker compose exec -T postgres createdb -U ontology --template=template0 "$restore_db"
 docker compose exec -T postgres pg_restore -U ontology -d "$restore_db" \
   --exit-on-error --single-transaction < "$backup"
@@ -1322,15 +1322,24 @@ ORDER BY position
 \gexec
 SQL
 }
-original_counts="$(snapshot_counts ontology)"
+original_counts="$(snapshot_counts "$database")"
 restored_counts="$(snapshot_counts "$restore_db")"
 test "$original_counts" = "$restored_counts"
-DATABASE_URL="postgresql://ontology:${ONTOLOGY_DB_PASSWORD}@127.0.0.1:55432/${restore_db}" \
-  cargo run --locked -- init
+restore_init() {
+  python3 -B - "$restore_db" <<'PY'
+import os
+import sys
+from urllib.parse import urlsplit
+
+route = urlsplit(os.environ["DATABASE_URL"])
+os.environ["DATABASE_URL"] = route._replace(path="/" + sys.argv[1]).geturl()
+os.execvp("cargo", ["cargo", "run", "--locked", "--", "init"])
+PY
+}
+restore_init
 upgraded_counts="$(snapshot_counts "$restore_db")"
 test "$original_counts" = "$upgraded_counts"
-DATABASE_URL="postgresql://ontology:${ONTOLOGY_DB_PASSWORD}@127.0.0.1:55432/${restore_db}" \
-  cargo run --locked -- init
+restore_init
 repeated_counts="$(snapshot_counts "$restore_db")"
 test "$upgraded_counts" = "$repeated_counts"
 

@@ -20,7 +20,7 @@ SPEC = importlib.util.spec_from_file_location("connection", Path(__file__).resol
 c = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(c)
 SECRET = "test_secret_0123456789"
-ENV = {"ONTOLOGY_DB_PASSWORD": SECRET}
+ENV = {"ONTOLOGY_DB_PASSWORD": SECRET, "DATABASE_URL": f"postgresql://ontology:{SECRET}@127.0.0.1:55432/ontology"}
 INFO = dict(id="a" * 64, name="/" + c.CONTAINER, running=True, network="bridge",
             bindings=c.PORTS, ports=c.PORTS,
             mounts=[dict(Type="volume", Name=c.VOLUME, Destination=c.DATA_PATH, RW=True)])
@@ -161,6 +161,58 @@ class TempTests(unittest.TestCase):
         with self.assertRaises(c.Failure):
             c.server_environment(self.root)
 
+    def test_migrated_database_drives_connection_probe_and_sync(self):
+        selected = f"postgresql://ontology:{SECRET}@127.0.0.1:55432/ontology_migrated"
+        (self.root / ".env").write_text(f"DATABASE_URL={selected}\nONTOLOGY_DB_PASSWORD=ignored\n")
+        env = c.server_environment(self.root, target="database")
+        self.assertEqual(env["DATABASE_URL"], selected)
+        with patch.object(c, "command") as command:
+            c.psql("docker", INFO["id"], "SELECT current_database();", env)
+        argv = command.call_args.args[0]
+        self.assertEqual(argv[argv.index("-d") + 1], "dbname=ontology_migrated require_auth=scram-sha-256")
+        self.assertEqual(command.call_args.kwargs["env"]["PGPASSWORD"], SECRET)
+        self.assertNotIn(SECRET, " ".join(argv))
+        settings = self.root / "sync.local.json"
+        settings.touch()
+        with patch.object(c, "checked_database_environment", return_value=env) as checked, \
+                patch.object(c.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
+            self.assertEqual(c.sync_once(self.root), 0)
+        checked.assert_called_once_with("database", self.root)
+        self.assertEqual(run.call_args.args[0][-1], "sync-once")
+        self.assertEqual(run.call_args.kwargs["env"]["DATABASE_URL"], selected)
+        self.assertEqual(run.call_args.kwargs["env"]["ONTOLOGY_SYNC_CONFIG"], str(settings))
+
+    def test_explicit_route_cannot_silently_fall_back_to_bootstrap_database(self):
+        for suffix in ("/ontology_migrated?dbname=ontology", "/bad name", "/"):
+            with self.subTest(suffix=suffix):
+                (self.root / ".env").write_text(
+                    f"DATABASE_URL='postgresql://ontology:{SECRET}@127.0.0.1:55432{suffix}'\n"
+                    f"ONTOLOGY_DB_PASSWORD={SECRET}\n")
+                with self.assertRaises(c.Failure) as caught:
+                    c.server_environment(self.root, target="database")
+                self.assertEqual(caught.exception.code, "database_binding_invalid")
+
+    def test_stale_mac_service_is_rejected_before_reusing_or_restarting_it(self):
+        self.repair_dependencies()
+        runtime = self.root / "runtime"
+        plist = self.root / "ontology.plist"
+        plist.touch()
+        (runtime / "scripts").mkdir(parents=True)
+        (self.root / "scripts").mkdir()
+        for name in c.SERVICE_SCRIPTS:
+            (runtime / name).write_text("fixture script")
+            (self.root / name).write_text("fixture script")
+        (runtime / ".env").write_text("stale fixture setting")
+        with patch.multiple(c, SERVICE_PLIST=plist, SERVICE_RUNTIME=runtime):
+            self.assertEqual(c.check("app", self.root)["code"], "service_binding_stale")
+            with self.assertRaises(c.Failure) as caught:
+                c.repair(self.root)
+            self.assertEqual(caught.exception.code, "service_binding_stale")
+            c.existing_app.assert_not_called()
+            c.restart_login_service.assert_not_called()
+            (runtime / ".env").write_bytes((self.root / ".env").read_bytes())
+            c.require_current_login_service(self.root)
+
     def test_full_schema_ledger_and_manifest_drift(self):
         manifest = c.sql_manifest(self.root)
         ledger = dict(baseline=[dict(singleton=True, digest=manifest["baseline.sql"])],
@@ -300,7 +352,7 @@ class TempTests(unittest.TestCase):
             self.assertEqual(run.call_count, 2)
             run.reset_mock()
             wrong_password = "incorrect_password_012345"
-            env.return_value = dict(ONTOLOGY_DB_PASSWORD=wrong_password)
+            env.return_value = {**ENV, "DATABASE_URL": ENV["DATABASE_URL"].replace(SECRET, wrong_password)}
             output = io.StringIO()
             with contextlib.redirect_stdout(output):
                 self.assertEqual(c.main(["check", "--target", "database"]), 1)

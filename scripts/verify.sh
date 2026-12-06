@@ -9,6 +9,7 @@ verify_brain_wrapper() (
   trap 'exit 1' INT TERM
   mkdir -p "$wrapper_fixture/scripts" "$wrapper_fixture/target/debug" "$wrapper_fixture/capture"
   cp "$wrapper_source" "$wrapper_fixture/scripts/brain.sh"
+  cp "$(dirname "$wrapper_source")/local-db-env.sh" "$wrapper_fixture/scripts/local-db-env.sh"
   cat > "$wrapper_fixture/target/debug/ontology" <<'CHILD'
 #!/usr/bin/env bash
 set -euo pipefail

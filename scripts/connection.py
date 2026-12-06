@@ -31,12 +31,15 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import unquote, urlsplit
 
 
 ROOT = Path(__file__).resolve().parents[1]
 LAUNCHER = Path.home() / "Desktop/온톨로지 연결 복구.command"
 SERVICE_LABEL = "ontology"
 SERVICE_PLIST = Path.home() / "Library/LaunchAgents" / f"{SERVICE_LABEL}.plist"
+SERVICE_RUNTIME = Path.home() / "Library/Application Support/ontology"
+SERVICE_SCRIPTS = ("scripts/serve-local.sh", "scripts/local-db-env.sh")
 SERVICE_TARGET = f"gui/{os.getuid()}/{SERVICE_LABEL}"
 CONTAINER = "ontology-postgres-1"
 VOLUME = "ontology-data"
@@ -158,11 +161,12 @@ def inspect_container(docker):
 def psql(docker, container_id, sql, env):
     # Container-local loopback uses trust. Docker DNS reaches this same existing
     # container over its network address; require SCRAM so trust cannot pass.
-    child_env = dict(os.environ, PGPASSWORD=env["ONTOLOGY_DB_PASSWORD"])
+    database, password = local_database(env)
+    child_env = dict(os.environ, PGPASSWORD=password)
     return command([docker, "exec", "--env", "PGOPTIONS=" + PG_OPTIONS,
                     "--env", "PGCONNECT_TIMEOUT=3", "--env", "PGPASSWORD", container_id,
                     "psql", "-X", "-w", "-h", CONTAINER, "-p", "5432",
-                    "-U", "ontology", "-d", "dbname=ontology require_auth=scram-sha-256",
+                    "-U", "ontology", "-d", f"dbname={database} require_auth=scram-sha-256",
                     "-At", "-v", "ON_ERROR_STOP=1", "-c", sql],
                    "database", "database_unavailable", "기존 DB의 인증된 읽기 전용 조회가 실패했습니다.",
                    timeout=PSQL_TIMEOUT, env=child_env)
@@ -225,17 +229,23 @@ def _app_health(url):
         raise Failure("app", "health_invalid", "앱의 상태 응답 형식이 예상과 다릅니다.")
 
 
+def checked_database_environment(target, root):
+    docker = docker_ready()
+    info = inspect_container(docker)
+    env = server_environment(root, target=target)
+    database_health(docker, info, env)
+    verify_schema(docker, info, sql_manifest(root), env)
+    return env
+
+
 def check(target, root=ROOT):
     try:
-        docker = docker_ready()
-        info = inspect_container(docker)
-        env = server_environment(root, target=target)
-        database_health(docker, info, env)
-        verify_schema(docker, info, sql_manifest(root), env)
+        checked_database_environment(target, root)
         if target == "app":
+            require_current_login_service(root)
             app_health()
         return dict(ok=True, target=target, layer=target, code="ready",
-                    message="앱의 DB 기반 지도 조회가 정상입니다." if target == "app" else "DB 조회가 정상입니다.",
+                    message="설정 DB와 실행 중인 앱의 HTTP 응답이 각각 정상입니다." if target == "app" else "DB 조회가 정상입니다.",
                     impact="")
     except Failure as error:
         return error.result(target)
@@ -279,31 +289,58 @@ def unchanged(manifest, root=ROOT):
         raise Failure("recovery", "schema_drift", "복구 중 SQL 소스가 변경되어 서버 시작을 중단했습니다.")
 
 
+def local_database(env):
+    try:
+        route = urlsplit(env["DATABASE_URL"])
+        database = route.path.removeprefix("/")
+        password = unquote(route.password or "")
+        if (route.scheme in ("postgresql", "postgres")
+                and (route.hostname, route.port, route.username) == ("127.0.0.1", 55432, "ontology")
+                and not route.query and not route.fragment
+                and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,62}", database)
+                and password and "\0" not in password):
+            return database, password
+    except (KeyError, ValueError):
+        pass
+    raise Failure("recovery", "database_binding_invalid", "기존 .env의 로컬 PostgreSQL 주소를 확인해야 합니다.")
+
+
 def server_environment(root=ROOT, *, target="app"):
     # The existing .env is trusted executable shell configuration, as in brain.sh.
     # Drop inherited enablement so only the .env's exact sync setting is retained.
     inherited = dict(os.environ)
     for key in ("DATABASE_URL", "ONTOLOGY_DB_PASSWORD", "ONTOLOGY_SYNC_CONFIG", "BASH_ENV", "ENV"):
         inherited.pop(key, None)
-    script = ('set -e; set -a; source "$1" >/dev/null 2>&1; set +a; '
-              'exec "$2" -c \'import json,os; print(json.dumps(dict(os.environ)))\'')
+    script = ('set -e; test -f "$2"; source "$1"; read_local_db_settings "$2"; '
+              'resolve_local_database || unset DATABASE_URL; '
+              'exec "$3" -I -c \'import json,os; print(json.dumps(dict(os.environ)))\'')
     raw = command(["/bin/bash", "--noprofile", "--norc", "-c", script,
-                   "ontology-env", str(root / ".env"), sys.executable],
+                   "ontology-env", str(ROOT / "scripts/local-db-env.sh"), str(root / ".env"), sys.executable],
                   "recovery", "env_unavailable", "기존 .env 설정을 읽을 수 없습니다.",
                   cwd=root, env=inherited)
     try:
         env = json.loads(raw)
-        valid = (isinstance(env, dict) and all(isinstance(k, str) and isinstance(v, str)
-                                             for k, v in env.items())
-                 and re.fullmatch(r"[A-Za-z0-9_-]{16,128}", env.get("ONTOLOGY_DB_PASSWORD", "")))
+        valid = isinstance(env, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in env.items())
     except (ValueError, TypeError):
         valid = False
-    if not valid:
+    if not valid or not env.get("DATABASE_URL"):
         raise Failure("recovery", "password_invalid", "기존 DB 비밀번호 설정의 형식을 확인해야 합니다.")
-    env["DATABASE_URL"] = "postgresql://ontology:" + env["ONTOLOGY_DB_PASSWORD"] + "@127.0.0.1:55432/ontology"
+    local_database(env)
     if target == "app" and env.get("ONTOLOGY_PORT", "47831") != "47831":
         raise Failure("recovery", "app_port_mismatch", "앱 포트 설정이 기존 로컬 연결 주소와 다릅니다.")
     return env
+
+
+def sync_once(root=ROOT):
+    settings = root / "sync.local.json"
+    if not settings.is_file():
+        raise Failure("recovery", "sync_config_missing", "sync.local.json에서 갱신할 원문 경로를 먼저 설정하세요.")
+    env = checked_database_environment("database", root)
+    env["ONTOLOGY_SYNC_CONFIG"] = str(settings)
+    try:
+        return subprocess.run([str(root / "target/debug/ontology"), "sync-once"], cwd=root, env=env).returncode
+    except OSError:
+        raise Failure("recovery", "sync_start_failed", "현재 빌드로 자료 갱신을 시작할 수 없습니다.") from None
 
 
 @contextmanager
@@ -347,6 +384,19 @@ def existing_app():
     except Failure:
         raise Failure("app", "listener_unknown", "앱 포트를 다른 서버가 사용 중이거나 기존 서버가 응답하지 않습니다. 해당 서버를 직접 확인하세요.") from None
     return True
+
+
+def require_current_login_service(root):
+    if not SERVICE_PLIST.is_file():
+        return
+    try:
+        current = all((root / relative).read_bytes() == (SERVICE_RUNTIME / relative).read_bytes()
+                      for relative in (*SERVICE_SCRIPTS, ".env"))
+    except OSError:
+        current = False
+    if not current:
+        raise Failure("app", "service_binding_stale",
+                      "설치된 Mac 앱의 연결 설정이 현재 checkout과 다릅니다. 앱 설치본을 갱신하세요.")
 
 
 def restart_login_service():
@@ -448,8 +498,9 @@ def repair(root=ROOT, target="app"):
             unchanged(manifest, root)
             return dict(ok=True, target="database", layer="database", code="ready",
                         message="DB 조회가 정상입니다.", impact="")
+        require_current_login_service(root)
         if existing_app():
-            print("기존 앱의 DB 기반 지도 조회가 정상입니다. 실행 중인 서버를 그대로 사용합니다.")
+            print("설정 DB와 기존 앱의 HTTP 응답을 각각 확인했습니다. 실행 중인 앱의 DB는 별도 확인이 필요합니다.")
             return
         if restart_login_service():
             try:
@@ -483,7 +534,7 @@ def repair(root=ROOT, target="app"):
         running = existing_app()
         unchanged(manifest, root)
         if running:
-            print("기존 앱의 DB 기반 지도 조회가 정상입니다. 실행 중인 서버를 그대로 사용합니다.")
+            print("설정 DB와 기존 앱의 HTTP 응답을 각각 확인했습니다. 실행 중인 앱의 DB는 별도 확인이 필요합니다.")
             return
         run_server(env, root, binary)
 
@@ -520,8 +571,15 @@ def main(argv=None):
         sub.add_argument("--target", choices=("app", "database"), default="app")
     sub = actions.add_parser("repair", help="기존 연결 복구; DB 전용 준비는 JSON 출력 후 종료")
     sub.add_argument("--target", choices=("app", "database"), default="app")
+    actions.add_parser("database-name", help="현재 로컬 설정이 가리키는 DB 이름만 출력")
+    actions.add_parser("sync-once", help="현재 로컬 DB와 schema를 확인하고 지정된 자료 갱신")
     args = parser.parse_args(argv)
     try:
+        if args.action == "database-name":
+            print(local_database(server_environment(target="database"))[0])
+            return 0
+        if args.action == "sync-once":
+            return sync_once()
         if args.action in ("check", "alert"):
             result = check(args.target)
             if args.action == "alert" and not result["ok"]:

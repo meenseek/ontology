@@ -20,10 +20,11 @@ import connection
 
 
 ROOT = Path(__file__).resolve().parents[1]
-RUNTIME = Path.home() / "Library/Application Support/ontology"
+RUNTIME = connection.SERVICE_RUNTIME
 LABEL = "ontology"
 PLIST = Path.home() / "Library/LaunchAgents" / f"{LABEL}.plist"
 PROGRAM = RUNTIME / "scripts/serve-local.sh"
+SERVICE_SCRIPTS = connection.SERVICE_SCRIPTS
 LOG = Path.home() / "Library/Logs/ontology.log"
 DOMAIN = f"gui/{os.getuid()}"
 
@@ -55,13 +56,11 @@ def app_ready() -> bool:
 
 def build_matches() -> bool:
     def artifacts(base: Path) -> dict:
-        required = [base / path for path in (
-            "scripts/serve-local.sh", "target/debug/ontology", "web/dist/index.html",
-        )]
+        required = [base / path for path in (*SERVICE_SCRIPTS, ".env", "target/debug/ontology", "web/dist/index.html")]
         for path in required:
             if not path.is_file():
                 raise FileNotFoundError(f"빌드 파일이 없습니다: {path}")
-        files = required[:2] + [path for path in (base / "web/dist").rglob("*") if path.is_file()]
+        files = required[:-1] + [path for path in (base / "web/dist").rglob("*") if path.is_file()]
         return {path.relative_to(base): hashlib.sha256(path.read_bytes()).digest() for path in files}
 
     return artifacts(ROOT) == artifacts(RUNTIME)
@@ -110,7 +109,8 @@ def install() -> None:
         stage.mkdir(mode=0o700)
         (stage / "scripts").mkdir(mode=0o700)
         (stage / "target/debug").mkdir(parents=True, mode=0o700)
-        shutil.copy2(ROOT / "scripts/serve-local.sh", stage / "scripts/serve-local.sh")
+        for path in SERVICE_SCRIPTS:
+            shutil.copy2(ROOT / path, stage / path)
         shutil.copy2(ROOT / "target/debug/ontology", stage / "target/debug/ontology")
         shutil.copytree(ROOT / "web/dist", stage / "web/dist")
         shutil.copyfile(ROOT / ".env", stage / ".env")
