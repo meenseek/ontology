@@ -1,6 +1,6 @@
 import GraphInstructions from "./GraphInstructions";
 import { Component, Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { ReactNode } from "react";
+import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent, ReactNode } from "react";
 import Documents from "./Documents";
 import OriginalDetail from "./OriginalDetail";
 import Memory from "./Memory";
@@ -140,24 +140,45 @@ export default function App() {
   const focusReturn = useRef<{ kind: "panel" | "explorer"; target: HTMLElement | null } | null>(null);
   const [narrow, setNarrow] = useState(() => window.matchMedia("(max-width: 900px)").matches);
   const workspaceElement = useRef<HTMLElement>(null);
-  const [mapWidth, setMapWidth] = useState(Infinity);
+  const separatorElement = useRef<HTMLDivElement>(null);
+  const resizePointer = useRef<{ id: number; x: number; width: number } | null>(null);
+  const [requestedWidth, setRequestedWidth] = useState<number>();
+  const [pane, setPane] = useState({ workspace: 0, detail: 0, explorer: 0, minimum: 360 });
   // Keep a readable map after both panels: a filter uses the existing modal
   // interaction when its overlay would leave less than a mobile reading width.
-  const overlayExplorer = !narrow && !!panel && mapWidth < 360;
-  useEffect(() => {
+  const overlayExplorer = !narrow && !!panel && pane.workspace > 0 && pane.workspace - pane.detail - pane.explorer < pane.minimum;
+  const maximumWidth = Math.max(pane.minimum, pane.workspace - pane.minimum - (explore && !overlayExplorer ? pane.explorer : 0));
+  useLayoutEffect(() => {
     const workspace = workspaceElement.current;
     if (!workspace) return;
     const measure = () => {
-      // A hidden/non-layout document has no measured width; retain the last
-      // real reading width rather than treating zero as an obstructed map.
       if (workspace.clientWidth <= 0) return;
-      setMapWidth(workspace.clientWidth - (panelElement.current?.getBoundingClientRect().width ?? 0) - (parseFloat(getComputedStyle(workspace).getPropertyValue("--explorer-width")) || 0));
+      const style = getComputedStyle(workspace);
+      setPane({
+        workspace: workspace.clientWidth,
+        detail: Math.round(panelElement.current?.getBoundingClientRect().width ?? 0),
+        explorer: parseFloat(style.getPropertyValue("--explorer-width")) || 0,
+        minimum: parseFloat(style.getPropertyValue("--pane-minimum")) || 360,
+      });
     };
-    // Columns depend on viewport and panel presence, both covered here. This
-    // does not introduce a ResizeObserver requirement to the App/list reader.
     window.addEventListener("resize", measure);
     measure(); return () => window.removeEventListener("resize", measure);
-  }, [!!panel, !!session]);
+  }, [!!panel, !!session, narrow, requestedWidth]);
+  function resizeDetail(width: number) {
+    setRequestedWidth(Math.min(maximumWidth, Math.max(pane.minimum, Math.round(width))));
+  }
+  function resizeWithKeyboard(event: ReactKeyboardEvent<HTMLDivElement>) {
+    let next: number;
+    switch (event.key) {
+      case "ArrowLeft": next = pane.detail + 24; break;
+      case "ArrowRight": next = pane.detail - 24; break;
+      case "Home": next = pane.minimum; break;
+      case "End": next = maximumWidth; break;
+      default: return;
+    }
+    event.preventDefault();
+    resizeDetail(next);
+  }
   const liveSelected = data?.model.nodes.find(n => n.id === route.focus) ?? null;
   const heldSelection = editorSelection?.scope === route.scope && editorSelection.id === route.focus ? editorSelection : null;
   const selected = heldSelection ?? liveSelected;
@@ -366,7 +387,7 @@ export default function App() {
   }
   function closePanel(): boolean {
     if (busy || !confirmDiscard()) return false;
-    const restoreFocus = !!panel && !!panelElement.current?.contains(document.activeElement);
+    const restoreFocus = !!panel && (panelElement.current?.contains(document.activeElement) || document.activeElement === separatorElement.current);
     setPanel(null); setManaging(false); setMemoryItem(null); syncRoute({ ...routeRef.current, focus: null });
     if (restoreFocus) focusReturn.current = { kind: "panel", target: opener.current };
     return true;
@@ -400,10 +421,14 @@ export default function App() {
   useEffect(() => { if (explore && (narrow && !panel || overlayExplorer)) explorerClose.current?.focus(); }, [explore, narrow, panel, overlayExplorer]);
   useEffect(() => { if (panel) closeButton.current?.focus(); }, [!!panel, !!session, narrow]);
   useEffect(() => {
-    if (!panel && !(explore && narrow)) return;
+    if (!panel && !explore) return;
     const modal = explore && overlayExplorer ? explorerElement.current : panel ? panelElement.current : explorerElement.current;
     const keydown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !busy) { event.preventDefault(); if (explore && overlayExplorer) closeExplorer(); else if (panel) closePanel(); else closeExplorer(); }
+      if (event.key === "Escape" && !busy) {
+        event.preventDefault();
+        if (explore && (!panel || overlayExplorer || explorerElement.current?.contains(document.activeElement))) closeExplorer();
+        else if (panel) closePanel();
+      }
       if (event.key !== "Tab" || !(narrow || explore && overlayExplorer)) return;
       const controls = [...(modal?.querySelectorAll<HTMLElement>('button:not(:disabled), a[href], input:not(:disabled), textarea:not(:disabled), select:not(:disabled), summary, [tabindex="0"]') ?? [])].filter(el => {
         if (!el.getClientRects().length || getComputedStyle(el).visibility !== "visible") return false;
@@ -449,8 +474,8 @@ export default function App() {
       </form>
       <button ref={manageButton} className="manage-button" disabled={!session || busy} onClick={startRecord}>기록 남기기</button>
     </header>
-    <main ref={workspaceElement} className={`map-workspace ${!fallback ? "map-view" : ""} ${panel ? "panel-open" : ""} ${explore && !overlayExplorer ? "explorer-open" : ""} ${explore && overlayExplorer ? "explorer-modal" : ""}`}>
-      {explore && <aside ref={explorerElement} className="map-sidebar" role={narrow || overlayExplorer ? "dialog" : undefined} aria-modal={narrow || overlayExplorer || undefined} aria-label="지식 탐색" inert={!!panel && narrow}>
+    <main ref={workspaceElement} style={requestedWidth === undefined ? undefined : { "--requested-pane-width": `${requestedWidth}px` } as CSSProperties} className={`map-workspace ${!fallback ? "map-view" : ""} ${panel ? "panel-open" : ""} ${explore && !overlayExplorer ? "explorer-open" : ""} ${explore && overlayExplorer ? "explorer-modal" : ""}`}>
+      {explore && <aside id="knowledge-explorer" ref={explorerElement} className="map-sidebar" role={narrow || overlayExplorer ? "dialog" : undefined} aria-modal={narrow || overlayExplorer || undefined} aria-label="지식 탐색" inert={!!panel && narrow}>
         <div className="sidebar-heading"><h2>탐색 조건</h2><button ref={explorerClose} className="quiet" aria-label="탐색 조건 닫기" onClick={closeExplorer}>닫기</button></div>
         <div className="filter-row">
           <label>표시 종류<select value={filters.kind} disabled={busy} onChange={e => setFilters(f => ({ ...f, kind: e.target.value as Filters["kind"] }))}><option value="all">모두</option><option value="knowledge">문서와 기록</option>{Object.entries(kindName).filter(([id]) => id !== "folder" || showFolders).map(([id, name]) => <option key={id} value={id}>{name}</option>)}</select></label>
@@ -471,7 +496,7 @@ export default function App() {
         <div className="map-toolbar"><div className="map-title"><h1>{folder ? folder.label : cluster ? cluster.label : route.q ? `“${route.q}” 검색` : "지식 지도"}</h1><p className="count-breakdown"><span>표시 중</span>{" · "}<span>문서 {data ? displayed.filter(n => n.kind === "document").length : "—"}</span>{" · "}<span>기록 {data ? displayed.filter(n => n.kind === "memory").length : "—"}</span>{" · "}<span>관계 {data ? shown.links.filter(link => link.kind !== "parent").length : "—"}</span>{showFolders && data && <>{" · "}<span>부모·소속 {shown.links.filter(link => link.kind === "parent").length}</span></>}</p></div>
           <div className="map-actions">
             {fallback && !route.q && <label className="list-sort">표시 항목 정렬<select aria-label="표시 항목 정렬" value={listSort} disabled={busy} onChange={event => setListSort(event.target.value as ListSort)}><option value="updated">최근 수정순</option><option value="created">최근 추가순</option><option value="name">이름순</option></select></label>}
-            <div className="map-action-buttons"><button ref={filterButton} disabled={busy} aria-expanded={explore} onClick={() => explore ? closeExplorer() : setExplore(true)}>필터·묶음</button>
+            <div className="map-action-buttons"><button ref={filterButton} className="explorer-toggle" disabled={busy} aria-expanded={explore} aria-controls={explore ? "knowledge-explorer" : undefined} title={explore ? "탐색 사이드바 닫기" : "탐색 사이드바 열기"} onClick={() => explore ? closeExplorer() : setExplore(true)}><svg aria-hidden="true" viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="1" /><path d="M6 3v10" /></svg>필터·묶음</button>
             <button disabled={busy} onClick={() => { if (webglFailed) { setWebglFailed(false); setListMode(false); } else setListMode(v => !v); }}>{fallback ? "3D 보기" : "목록 보기"}</button>
             <details className="view-options"><summary>보기 설정<svg aria-hidden="true" viewBox="0 0 16 16"><path d="m4 6 4 4 4-4" /></svg></summary><div>
               <label>묶음 기준<select aria-label="묶음 기준" value={view} disabled={busy} onChange={event => changeView(event.target.value as GraphView)}><option value="purpose">목적</option><option value="relationships">관계</option></select></label>
@@ -507,7 +532,38 @@ export default function App() {
           <section><h3>해석할 때 주의할 점</h3><p>과거 출처 근거는 갈색의 가는 선이며 군집에서 제외합니다. 단독 항목은 연결된 자료 곁에 배치될 수 있습니다. ‘저장’은 사실 검증을 뜻하지 않습니다. 출처 확인 시각만 바뀌면 변경으로 표시하지 않습니다.</p></section>
         </div></details></div>
       </section>
-      {panel && session && <aside ref={panelElement} className="management-panel" inert={explore && overlayExplorer} role="dialog" aria-modal={narrow || undefined} aria-label={panel === "manage" ? "기록 남기기" : "선택한 자료 상세"}>
+      {panel && session && !narrow && !(explore && overlayExplorer) && <div
+        ref={separatorElement}
+        className="reading-separator"
+        role="separator"
+        tabIndex={0}
+        aria-label="자료 패널 너비"
+        title="드래그하거나 방향키로 자료 패널 너비 조절"
+        aria-controls="reading-panel"
+        aria-orientation="vertical"
+        aria-valuemin={pane.minimum}
+        aria-valuemax={maximumWidth}
+        aria-valuenow={Math.max(pane.minimum, pane.detail)}
+        aria-valuetext={`${Math.max(pane.minimum, pane.detail)}픽셀`}
+        onKeyDown={resizeWithKeyboard}
+        onPointerDown={event => {
+          if (event.button !== 0 || !event.isPrimary) return;
+          event.preventDefault();
+          event.currentTarget.focus({ preventScroll: true });
+          event.currentTarget.setPointerCapture(event.pointerId);
+          resizePointer.current = { id: event.pointerId, x: event.clientX, width: pane.detail };
+        }}
+        onPointerMove={event => {
+          const drag = resizePointer.current;
+          if (drag?.id === event.pointerId && event.currentTarget.hasPointerCapture(event.pointerId)) {
+            resizeDetail(drag.width + drag.x - event.clientX);
+          }
+        }}
+        onLostPointerCapture={event => {
+          if (resizePointer.current?.id === event.pointerId) resizePointer.current = null;
+        }}
+      />}
+      {panel && session && <aside id="reading-panel" ref={panelElement} className="management-panel" inert={explore && overlayExplorer} role="dialog" aria-modal={narrow || undefined} aria-label={panel === "manage" ? "기록 남기기" : "선택한 자료 상세"}>
         <div className="panel-heading"><span>{panel === "manage" ? "기록 남기기" : selected ? kindName[selected.kind] : memorySeed ? "기록" : "자료 상세"}</span><div className="panel-actions">{panel === "node" && selected?.kind === "document" && <button disabled={busy} onClick={() => { const section = documentContext.current; if (section) { section.open = true; section.scrollIntoView({ block: "start" }); section.querySelector("summary")?.focus(); } }}>분류·연결</button>}{panel === "node" && (memorySeed || selected && knowledge(selected) && !isNativeOriginal(selected)) && <button disabled={busy} aria-expanded={managing} onClick={toggleManagement}>{managing ? "읽기로 돌아가기" : "관리"}</button>}<button ref={closeButton} disabled={busy} aria-label="관리 패널 닫기" onClick={closePanel}>닫기 ×</button></div></div>
         <div aria-live="polite">{statusMessages}</div>
         {editorSourceChanged && <p className="notice" role="status">지도에서 편집 중인 자료를 같은 위치로 확인하지 못했습니다. 초안은 유지했습니다. 원문을 다시 확인하거나 초안을 복사한 뒤 이동하세요.</p>}
