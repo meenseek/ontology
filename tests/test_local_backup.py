@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -151,9 +152,11 @@ class BackupTests(unittest.TestCase):
     def install_environment(self, **extra):
         session = unittest.mock.MagicMock()
         session.__enter__.return_value.query.return_value = b"fixture-store\n"
-        with patch.object(backup, "LINUX", True), patch.object(Path, "is_mount", return_value=True), \
+        with patch.object(backup, "LINUX", True), patch.object(backup, "UNIT_DIR", self.base / "units"), \
+                patch.object(Path, "is_mount", return_value=True), \
                 patch.object(backup, "volume_info", return_value={"VolumeUUID": "U", "MountPoint": "m"}), \
                 patch.object(backup, "check_container"), patch.object(backup, "Session", return_value=session), \
+                patch.object(backup, "launcher_database", return_value="ontology"), \
                 patch.object(backup, "command", return_value=b"0" * 40), \
                 patch.object(backup.shutil, "which", return_value="/usr/bin/fixture"), \
                 patch.object(backup, "destination"):
@@ -172,6 +175,81 @@ class BackupTests(unittest.TestCase):
         self.assertEqual(again["retention"], {"daily": 7, "weekly": 4, "monthly": 3})
         self.assertEqual(backup.read_json(self.runtime / "config.json")["retention"],
                          {"daily": 7, "weekly": 4, "monthly": 3})
+
+    def test_reinstall_preserves_migrated_database_and_rejects_drift(self):
+        shutil.rmtree(self.runtime)
+        with self.install_environment(), patch.object(backup, "launcher_database", return_value="migrated") as route:
+            backup.install(self.install_args())
+            backup.install(self.install_args())
+            config = self.runtime / "config.json"
+            self.assertEqual(backup.read_json(config)["database"], "migrated")
+            previous = config.read_bytes()
+            route.return_value = "another_database"
+            with self.assertRaisesRegex(backup.BackupError, "use_switch_database"):
+                backup.install(self.install_args())
+        self.assertEqual(config.read_bytes(), previous)
+
+    def test_launcher_probe_returns_only_supported_local_database(self):
+        launcher = self.base / "brain.sh"
+        script = Path(backup.__file__).with_name("brain.sh")
+        launcher.parent.joinpath("scripts").mkdir()
+        launcher = launcher.parent / "scripts" / launcher.name
+        shutil.copyfile(script, launcher)
+        env_file = self.base / ".env"
+        route = "postgresql://ontology:synthetic_secret@127.0.0.1:55432/ontology_migrated"
+        env_file.write_text(f"DATABASE_URL={shlex.quote(route)}\n")
+        with patch.dict(os.environ, {"DATABASE_URL": "not-the-owner-configuration"}):
+            self.assertEqual(backup.launcher_database(launcher), "ontology_migrated")
+            env_file.write_text(f"DATABASE_URL={shlex.quote(route + '?dbname=other')}\n")
+            with self.assertRaisesRegex(backup.BackupError, "command_failed:env"):
+                backup.launcher_database(launcher)
+
+    def test_daily_skip_cannot_hide_same_store_database_drift(self):
+        config = {**self.config, "brain_launcher": "/fixture/brain.sh",
+                  "database": "active", "destination": str(self.base / "active")}
+        state_path = backup.runtime_state(config, "status")
+        state = {"last_success_at": backup.now().isoformat(), "status": "success", "database": "active"}
+        backup.write_json(state_path, state)
+        with patch.object(backup, "launcher_database", return_value="clone"), \
+                patch.object(backup, "destination") as destination:
+            with self.assertRaisesRegex(backup.BackupError, "active_database_binding_changed"):
+                backup.run_backup(config)
+            destination.assert_not_called()
+        self.assertEqual(backup.read_json(state_path)["last_success_at"], state["last_success_at"])
+        with patch.object(backup, "launcher_database", return_value="active"):
+            self.assertEqual(backup.run_backup(config)["status"], "already_backed_up_today")
+
+    def test_switch_publishes_only_verified_separate_target(self):
+        old_root = self.base / "previous"
+        new_root = self.base / "active"
+        new_root.mkdir()
+        config = {**self.config, "destination": str(old_root)}
+        config_path = self.runtime / "config.json"
+        backup.write_json(config_path, config)
+        backup.write_json(self.runtime / "status.json", {"status": "old"})
+        args = backup.argparse.Namespace(brain_launcher="/fixture/brain.sh", destination=str(new_root))
+        with patch.object(backup, "launcher_database", return_value="active"), \
+                patch.object(backup, "source_revision", return_value="1" * 40), \
+                patch.object(backup, "destination", return_value=new_root), \
+                patch.object(backup, "install_runtime") as install, \
+                patch.object(backup, "run_backup", return_value={"status": "backup_verified_retention_failed"}) as run:
+            with self.assertRaisesRegex(backup.BackupError, "successful_restore_required"):
+                backup.switch_database(config, args)
+            self.assertEqual(backup.read_json(config_path), config)
+            install.assert_not_called()
+            args.destination = str(old_root / "nested")
+            with self.assertRaisesRegex(backup.BackupError, "destination_must_be_separate"):
+                backup.switch_database(config, args)
+            self.assertEqual(run.call_count, 1)
+            args.destination = str(new_root)
+            run.return_value = {"status": "success", "verification": {"full_rows_columns_schema_large_objects_equal": True}}
+            backup.switch_database(config, args)
+            install.assert_called_once()
+        selected = backup.read_json(config_path)
+        self.assertEqual((selected["database"], selected["destination"], selected["store_id"]),
+                         ("active", str(new_root), config["store_id"]))
+        self.assertNotEqual(backup.runtime_state(selected, "status"), self.runtime / "status.json")
+        self.assertEqual(backup.read_json(self.runtime / "status.json"), {"status": "old"})
 
     def test_failed_first_linux_install_leaves_no_blocking_runtime(self):
         shutil.rmtree(self.runtime)

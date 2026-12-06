@@ -39,6 +39,7 @@ LABEL = "ontology-backup"
 DEFAULT_RETENTION = {"daily": 14, "weekly": 8, "monthly": 6}
 KEY_SERVICE = "ontology.encrypted-backup"
 GENERATION = re.compile(r"ontology-\d{8}T\d{6}Z-[a-f0-9]{16}\Z")
+DATABASE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,62}\Z")
 RESTORE_DB = re.compile(r"ontology_backup_verify_[a-f0-9]{32}\Z")
 CONTEXT_GATE = 478310003
 SQL_SETTINGS = "SET timezone='UTC'; SET datestyle='ISO, YMD'; SET bytea_output='hex'; SET extra_float_digits=3; SET statement_timeout='180s'; SET lock_timeout='10s';"
@@ -105,6 +106,41 @@ def command(argv, *, data=None, timeout=30):
     # Provider errors can contain data, SQL literals or credentials. Never log them.
     require(result.returncode == 0, "command_failed:" + Path(argv[0]).name)
     return result.stdout
+
+
+def launcher_database(launcher):
+    launcher = regular(canonical_path(launcher))
+    # Use brain.sh's normal environment resolution. The probe returns only the
+    # database name and cannot expose DATABASE_URL in arguments or output.
+    probe = """
+import os
+from urllib.parse import urlsplit
+
+route = urlsplit(os.environ['DATABASE_URL'])
+if (route.scheme not in ('postgresql', 'postgres')
+        or (route.hostname, route.port, route.username) != ('127.0.0.1', 55432, 'ontology')
+        or route.query or route.fragment):
+    raise SystemExit(1)
+print(route.path.removeprefix('/'))
+"""
+    result = command(["env", "-u", "DATABASE_URL", "-u", "ONTOLOGY_DB_PASSWORD",
+        "-u", "BASH_ENV", "-u", "ENV", "ONTOLOGY_CLI_BINARY=" + sys.executable,
+        "bash", str(launcher), "-I", "-c", probe]).decode().strip()
+    require(DATABASE_NAME.fullmatch(result) and not RESTORE_DB.fullmatch(result),
+            "invalid_active_database_name")
+    return result
+
+
+def check_database_binding(config):
+    if launcher := config.get("brain_launcher"):
+        require(launcher_database(launcher) == config["database"], "active_database_binding_changed")
+
+
+def runtime_state(config, name):
+    if config.get("brain_launcher"):
+        binding = json.dumps([config["database"], config["destination"]]).encode()
+        name += "-" + hashlib.sha256(binding).hexdigest()
+    return RUNTIME / (name + ".json")
 
 
 def file_key(*, create=False):
@@ -445,6 +481,7 @@ def record_valid(config, directory):
             "unrecognized_generation_files")
     record = read_json(directory / "record.json")
     require(record.get("id") == directory.name and record.get("store_id") == config["store_id"]
+            and record.get("database", "ontology") == config["database"]
             and record.get("key_id") == config["key_id"] and record.get("restore_verified") is True,
             "unverified_generation")
     for filename, wanted in record["cipher_sha256"].items():
@@ -462,7 +499,7 @@ def prune(config, password, root):
         record = record_valid(config, directory)
         manifest = encrypted_json(config, password, directory / "manifest.gpg")
         require(all(manifest.get(field) == record.get(field)
-                    for field in ["id", "created_at", "store_id", "key_id", "restore_verified"])
+                    for field in ["id", "created_at", "store_id", "database", "key_id", "restore_verified"])
                 and manifest.get("verification") == record.get("verification"),
                 "retention_manifest_mismatch")
         records.append(record)
@@ -486,11 +523,12 @@ def due(state, current=None):
 
 
 def recover_partial(config, root):
-    pointer = RUNTIME / "partial-lease.json"
+    pointer = runtime_state(config, "partial-lease")
     if not pointer.exists():
         return
     current = read_json(pointer)
-    require(current.get("store_id") == config["store_id"] and GENERATION.fullmatch(current["id"]),
+    require(current.get("store_id") == config["store_id"] and GENERATION.fullmatch(current["id"])
+            and current.get("database", "ontology") == config["database"],
             "partial_lease_identity_mismatch")
     directory = root / (".partial-" + current["id"])
     if directory.exists():
@@ -503,13 +541,15 @@ def recover_partial(config, root):
 
 
 def run_backup(config, *, force=False):
-    state_path = RUNTIME / "status.json"
+    state_path = runtime_state(config, "status")
+    partial_path = runtime_state(config, "partial-lease")
     state = read_json(state_path) if state_path.exists() else {}
-    if not force and not due(state):
-        return {**state, "status": "already_backed_up_today"}
     started = time.monotonic()
     generation = None
     try:
+        check_database_binding(config)
+        if not force and not due(state):
+            return {**state, "status": "already_backed_up_today"}
         root = destination(config)
         check_container(config)
         password = key(config["store_id"])
@@ -519,7 +559,8 @@ def run_backup(config, *, force=False):
         require(not any(p.name.startswith(".partial-") for p in root.iterdir()),
                 "interrupted_backup_requires_inspection")
         identity = "ontology-" + now().strftime("%Y%m%dT%H%M%SZ") + "-" + secrets.token_hex(8)
-        write_json(RUNTIME / "partial-lease.json", {"id": identity, "store_id": config["store_id"]})
+        write_json(partial_path, {"id": identity, "store_id": config["store_id"],
+                                  "database": config["database"]})
         generation = root / (".partial-" + identity)
         generation.mkdir(mode=0o700)
         created_at = now().isoformat()
@@ -539,7 +580,9 @@ def run_backup(config, *, force=False):
                 os.fsync(stream.fileno())
             require(sequences(connection) == expected["sequences"], "sequence_changed_during_backup")
         verification = restore_check(config, password, generation, expected)
+        check_database_binding(config)
         manifest = {"id": identity, "created_at": created_at, "store_id": config["store_id"],
+            "database": config["database"],
             "key_id": config["key_id"], "restore_verified": True, "verification": verification,
             "code_revision": config["code_revision"], "fingerprint": expected,
             "scope": "Full database. Filesystem Core journals, credentials and unrelated files excluded; unresolved native apply blocks backup."}
@@ -548,6 +591,7 @@ def run_backup(config, *, force=False):
         checked_manifest = encrypted_json(config, password, generation / "manifest.gpg")
         require(checked_manifest == manifest, "manifest_roundtrip_mismatch")
         record = {"id": identity, "created_at": created_at, "store_id": config["store_id"],
+            "database": config["database"],
             "key_id": config["key_id"], "restore_verified": True,
             "cipher_sha256": {name: digest_file(generation / name) for name in ["database.dump.gpg", "manifest.gpg"]},
             "verification": verification}
@@ -555,9 +599,10 @@ def run_backup(config, *, force=False):
         final = root / identity
         generation.rename(final)
         generation = None
-        (RUNTIME / "partial-lease.json").unlink()
+        partial_path.unlink()
         state = {"status": "success", "last_success_at": now().isoformat(),
-            "generation": str(final), "record_sha256": digest_file(final / "record.json"),
+            "database": config["database"], "generation": str(final),
+            "record_sha256": digest_file(final / "record.json"),
             "verification": verification, "retention_status": "pending", "retention_removed": [],
             "duration_seconds": round(time.monotonic() - started, 3)}
         # A valid backup remains a daily success even when old files cannot be
@@ -578,11 +623,48 @@ def run_backup(config, *, force=False):
             for filename in ["database.dump.gpg", "manifest.gpg", "record.json"]:
                 (generation / filename).unlink(missing_ok=True)
             generation.rmdir()
-            (RUNTIME / "partial-lease.json").unlink(missing_ok=True)
+            partial_path.unlink(missing_ok=True)
         state = {**state, "status": "failed", "last_attempt_at": now().isoformat(),
                  "error": str(exc) if isinstance(exc, BackupError) else type(exc).__name__}
         write_json(state_path, state)
         raise
+
+
+def source_revision(root):
+    return command(["git", "-C", str(root), "rev-parse", "HEAD"]).decode().strip()
+
+
+def install_runtime():
+    installed = RUNTIME / "local_backup.py"
+    temporary = installed.with_suffix(".py.new")
+    require(not os.path.lexists(temporary), "unfinished_runtime_update")
+    try:
+        shutil.copy2(__file__, temporary)
+        os.replace(temporary, installed)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def switch_database(config, args):
+    launcher = str(canonical_path(args.brain_launcher))
+    target = canonical_path(args.destination)
+    old_target = canonical_path(config["destination"])
+    candidate = {**config, "brain_launcher": launcher, "database": launcher_database(launcher),
+        "destination": str(target), "code_revision": source_revision(Path(__file__).resolve().parents[1])}
+    if all(candidate[field] == config.get(field) for field in ("database", "destination", "brain_launcher")):
+        return run_backup(config)
+    require(not target.is_relative_to(old_target) and not old_target.is_relative_to(target),
+            "new_backup_destination_must_be_separate")
+    root = destination(candidate)
+    require(not any(root.iterdir()) or runtime_state(candidate, "status").exists()
+            or runtime_state(candidate, "partial-lease").exists(), "new_backup_destination_not_empty")
+    result = run_backup(candidate, force=True)
+    require(result["status"] == "success" and result["verification"]["full_rows_columns_schema_large_objects_equal"],
+            "successful_restore_required_before_switch")
+    check_database_binding(candidate)
+    install_runtime()
+    write_json(RUNTIME / "config.json", candidate)
+    return result
 
 
 def install(args):
@@ -593,16 +675,21 @@ def install(args):
                  "monthly": args.retention_monthly}
     mount = canonical_path(args.mount)
     require(mount.is_mount(), "backup_volume_not_mounted")
+    previous = read_json(RUNTIME / "config.json") if (RUNTIME / "config.json").exists() else None
+    launcher = (previous or {}).get("brain_launcher", str(root / "scripts/brain.sh"))
+    database = launcher_database(launcher)
+    require(previous is None or previous["database"] == database, "use_switch_database_for_active_binding")
     config = {"mount": str(mount), "destination": str(canonical_path(args.destination)),
         "volume_uuid": volume_info(mount)["VolumeUUID"], "store_id": args.store_id,
-        "container": args.container, "database": "ontology", "user": "ontology",
+        "container": args.container, "database": database, "user": "ontology",
         "docker": shutil.which("docker"), "gpg": shutil.which("gpg"),
-        "code_revision": command(["git", "-C", str(root), "rev-parse", "HEAD"]).decode().strip()}
+        "code_revision": source_revision(root)}
+    if previous is None or "brain_launcher" in previous:
+        config["brain_launcher"] = launcher
     require(config["docker"] and config["gpg"], "docker_and_gpg_required")
     check_container(config)
     with Session(config) as connection:
         require(connection.query("SELECT store_id::text FROM context_store;").decode().strip() == args.store_id, "wrong_store")
-    previous = read_json(RUNTIME / "config.json") if (RUNTIME / "config.json").exists() else None
     retention = {**DEFAULT_RETENTION, **((previous or {}).get("retention") or {}),
                  **{k: v for k, v in requested.items() if v is not None}}
     require(all(isinstance(v, int) and v >= 1 for v in retention.values()), "invalid_retention")
@@ -626,11 +713,7 @@ def install(args):
             require(all(previous.get(field) == config.get(field) for field in
                         ["mount", "destination", "volume_uuid", "store_id", "container", "key_id"]),
                     "existing_backup_binding_differs")
-        installed = RUNTIME / "local_backup.py"
-        temporary = installed.with_suffix(".py.new")
-        require(not temporary.exists(), "unfinished_runtime_update")
-        shutil.copy2(__file__, temporary)
-        os.replace(temporary, installed)
+        install_runtime()
         write_json(RUNTIME / "config.json", config)
     except BaseException:
         if created_runtime and not (RUNTIME / "config.json").exists():
@@ -644,7 +727,8 @@ def install(args):
 
 
 def enable(config):
-    state = read_json(RUNTIME / "status.json")
+    check_database_binding(config)
+    state = read_json(runtime_state(config, "status"))
     require(state.get("status") == "success" and state.get("verification", {}).get("full_rows_columns_schema_large_objects_equal"), "successful_restore_required_before_schedule")
     require(not schedule_present(), "schedule_already_exists")
     python = shutil.which("python3")
@@ -704,7 +788,7 @@ def enable_systemd(python, log):
 def verify(config, key_file=None):
     root = destination(config)
     check_container(config)
-    state = read_json(RUNTIME / "status.json")
+    state = read_json(runtime_state(config, "status"))
     generation = canonical_path(state["generation"])
     require(generation.parent == root, "generation_outside_configured_root")
     record = record_valid(config, generation)
@@ -716,13 +800,14 @@ def verify(config, key_file=None):
     require(key_id(value) == config["key_id"], "backup_key_changed")
     recover_restore(config)
     manifest = encrypted_json(config, value, generation / "manifest.gpg")
-    require(manifest["id"] == record["id"] and manifest["store_id"] == config["store_id"],
+    require(manifest["id"] == record["id"] and manifest["store_id"] == config["store_id"]
+            and manifest.get("database", "ontology") == config["database"],
             "manifest_identity_mismatch")
     verification = restore_check(config, value, generation, manifest["fingerprint"])
     result = {"verified_at": now().isoformat(), "generation": str(generation),
               "key_source": "recovery_file" if key_file else ("runtime_key_file" if LINUX else "keychain"),
               **verification}
-    write_json(RUNTIME / "recovery-verification.json", result)
+    write_json(runtime_state(config, "recovery-verification"), result)
     return result
 
 
@@ -738,6 +823,9 @@ def main():
     setup.add_argument("--retention-daily", type=int, default=None)
     setup.add_argument("--retention-weekly", type=int, default=None)
     setup.add_argument("--retention-monthly", type=int, default=None)
+    switch = sub.add_parser("switch-database", help="Verify the active CLI database in a separate archive before switching")
+    switch.add_argument("--brain-launcher", required=True)
+    switch.add_argument("--destination", required=True)
     run = sub.add_parser("run", help="Back up and fully restore-verify when due")
     run.add_argument("--force", action="store_true")
     sub.add_parser("enable", help="Activate only after a successful full restore")
@@ -760,12 +848,13 @@ def main():
             else:
                 result = install(args)
         else:
-            config = read_json(RUNTIME / "config.json")
             if args.action == "status":
-                state = RUNTIME / "status.json"
+                config = read_json(RUNTIME / "config.json")
+                state = runtime_state(config, "status")
                 result = {"config": config, "last_result": read_json(state) if state.exists() else None,
                           "schedule_file_present": schedule_present()}
             elif args.action == "export-key":
+                config = read_json(RUNTIME / "config.json")
                 target = canonical_path(args.output)
                 require(not target.is_relative_to(Path(config["mount"])), "key_must_be_on_a_separate_volume")
                 with target.open("xb") as stream:
@@ -774,10 +863,13 @@ def main():
             else:
                 with (RUNTIME / "operation.lock").open("a+b") as lock:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    config = read_json(RUNTIME / "config.json")
                     if args.action == "enable":
                         result = enable(config)
                     elif args.action == "verify":
                         result = verify(config, args.key_file)
+                    elif args.action == "switch-database":
+                        result = switch_database(config, args)
                     else:
                         result = run_backup(config, force=args.force)
         print(json.dumps(result, ensure_ascii=False))
