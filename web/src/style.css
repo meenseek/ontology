@@ -90,11 +90,14 @@ summary { cursor: pointer; color: var(--text-secondary); font-size: 13px; }
 .map-search input:focus { outline: none; border: 2px solid var(--focus-ring); padding: 9px; }
 .map-search button { flex: 0 0 auto; }
 .manage-button, .library-button { white-space: nowrap; }
-.map-workspace { --map-gutter: 26px; flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr); position: relative; background: var(--surface-page); }
+.map-workspace { --map-gutter: 26px; --pane-minimum: 360px; --pane-default: clamp(440px, 54vw, 760px); --pane-width: clamp(var(--pane-minimum), var(--requested-pane-width, var(--pane-default)), calc(100% - var(--pane-minimum))); flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr); position: relative; background: var(--surface-page); }
 .map-workspace.map-view { background: radial-gradient(ellipse at 50% 45%, var(--surface-map) 0, var(--surface-map-depth) 58%, var(--surface-map-edge) 100%); }
-.map-workspace.explorer-open { grid-template-columns: minmax(0, 1fr); }
-.map-workspace.panel-open { grid-template-columns: minmax(0, 1fr) clamp(440px, 54vw, 760px); }
-.map-workspace.panel-open.explorer-open { grid-template-columns: minmax(0, 1fr) clamp(440px, 54vw, 760px); }
+.map-workspace.panel-open { grid-template-columns: minmax(0, 1fr) var(--pane-width); }
+.explorer-toggle { display: inline-flex; align-items: center; gap: 6px; }
+.explorer-toggle svg { width: 15px; height: 15px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.4; }
+.explorer-toggle[aria-expanded="true"] { border-color: var(--focus-ring); }
+.explorer-toggle[aria-expanded="true"] svg path { stroke-width: 3; }
+.reading-separator { display: none; }
 .map-sidebar { position: absolute; inset: 0 auto 0 0; width: min(var(--explorer-width), 100%); z-index: 5; padding: 20px 18px; border-right: 1px solid var(--border); overflow-y: auto; background: var(--surface-sidebar); min-width: 0; box-shadow: 16px 0 36px color-mix(in srgb, var(--surface-map-edge) 33%, transparent); }
 .sidebar-heading { display: flex; justify-content: space-between; align-items: center; }
 .map-sidebar .sidebar-heading { position: sticky; top: -20px; margin: -20px -18px 0; padding: 12px 18px; z-index: 1; background: var(--surface-sidebar); border-bottom: 1px solid var(--border-subtle); }
@@ -331,11 +334,9 @@ dt { color: var(--text-muted); } dd { margin: 0; color: var(--text-secondary); o
 .evidence-source > button { text-align: left; overflow-wrap: anywhere; }
 .paused { padding: 40px; color: var(--text-secondary); }
 @media (max-width: 1200px) {
-  .map-workspace { --map-gutter: 20px; }
+  .map-workspace { --map-gutter: 20px; --pane-default: 400px; }
   .wordmark span { display: none; }
   .app-header { gap: 16px; padding-inline: 20px; }
-  .map-workspace.panel-open { grid-template-columns: minmax(0, 1fr) 400px; }
-  .map-workspace.panel-open.explorer-open { grid-template-columns: minmax(0, 1fr) 400px; }
   .map-toolbar { padding: 18px var(--map-gutter) 9px; flex-wrap: wrap; gap: 10px; }
   .map-actions { justify-content: flex-start; }
 }
@@ -350,6 +351,10 @@ dt { color: var(--text-muted); } dd { margin: 0; color: var(--text-secondary); o
   .map-sidebar { grid-column: 1 / 2; grid-row: 3 / 4; }
   .explorer-open .graph-list, .explorer-open .map-empty { margin-inline-start: var(--explorer-width); }
   .management-panel { grid-column: 2; grid-row: 1 / -1; }
+  .reading-separator { display: grid; position: absolute; inset: 0 var(--pane-width) 0 auto; transform: translateX(50%); width: 14px; z-index: 6; place-items: center; cursor: col-resize; touch-action: none; user-select: none; }
+  .reading-separator::after { content: ""; width: 4px; height: 36px; border-radius: 4px; background: var(--border-strong); pointer-events: none; }
+  .reading-separator:hover::after, .reading-separator:focus-visible::after { background: var(--focus-ring); }
+  .reading-separator:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
   .explorer-open .graph-group-target:focus:not(.core-name) { left: calc(var(--explorer-width) + 16px); top: 120px; bottom: auto; max-width: min(320px, calc(100% - var(--explorer-width) - 32px)); max-height: calc(100% - 136px); overflow-y: auto; z-index: 3; }
   .explorer-open .graph-group-navigation.with-keys { left: calc(var(--explorer-width) + var(--map-gutter)); }
   .explorer-open .graph-group-navigation.with-keys .graph-group-target:not(.core-name):focus { position: static; flex: 0 0 172px; left: auto; top: auto; bottom: auto; width: 172px; max-width: calc(100% - 4px); height: 50px; min-height: 50px; max-height: 50px; padding: 4px 8px; overflow: hidden; white-space: normal; }

@@ -25,6 +25,76 @@ const viewports = [
   { width: 390, height: 844 },
 ];
 
+test("explorer toggle and the reading divider keep desktop and narrow panes usable", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/map-preview.html");
+
+  const filters = page.getByRole("button", { name: "필터·묶음", exact: true });
+  const explorer = page.getByRole("complementary", { name: "지식 탐색" });
+  await expect(filters).toHaveAttribute("aria-expanded", "false");
+  await filters.click();
+  await expect(explorer).toBeVisible();
+  await expect(filters).toHaveAttribute("aria-controls", "knowledge-explorer");
+  await page.getByRole("button", { name: "탐색 조건 닫기" }).focus();
+  await page.keyboard.press("Escape");
+  await expect(explorer).toHaveCount(0);
+  await expect(filters).toBeFocused();
+
+  await page.getByRole("button", { name: "목록 보기", exact: true }).click();
+  const document = page.locator(".graph-list > button").filter({
+    has: page.getByText("제품 전략과 의사결정", { exact: true }),
+  });
+  await document.click();
+  const panel = page.getByRole("dialog", { name: "선택한 자료 상세" });
+  const separator = page.getByRole("separator", { name: "자료 패널 너비" });
+  const initial = (await panel.boundingBox())!.width;
+  const grip = (await separator.boundingBox())!;
+  const x = grip.x + grip.width / 2, y = grip.y + grip.height / 2;
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(x - 120, y, { steps: 4 });
+  await expect.poll(async () => (await panel.boundingBox())!.width).toBeCloseTo(initial + 120, 0);
+  await page.mouse.up();
+  await page.mouse.move(x + 120, y);
+  await expect.poll(async () => (await panel.boundingBox())!.width).toBeCloseTo(initial + 120, 0);
+
+  await page.mouse.move(x - 120, y);
+  await page.mouse.down();
+  await page.mouse.move(x - 160, y);
+  await expect.poll(async () => (await panel.boundingBox())!.width).toBeCloseTo(initial + 160, 0);
+  await separator.evaluate(element => element.addEventListener("pointermove", event => {
+    element.releasePointerCapture((event as PointerEvent).pointerId);
+  }, { once: true }));
+  await page.mouse.move(x - 190, y, { steps: 3 });
+  await page.mouse.up();
+  await expect.poll(async () => (await panel.boundingBox())!.width).toBeCloseTo(initial + 160, 0);
+
+  await page.mouse.move(x - 160, y);
+  await page.mouse.down();
+  await page.mouse.move(x - 120, y);
+  await page.mouse.up();
+  await expect.poll(async () => (await panel.boundingBox())!.width).toBeCloseTo(initial + 120, 0);
+
+  await separator.press("ArrowRight");
+  await expect.poll(async () => (await panel.boundingBox())!.width).toBeCloseTo(initial + 96, 0);
+  await separator.press("Home");
+  await expect(separator).toHaveAttribute("aria-valuenow", "360");
+  await separator.press("End");
+  await expect(separator).toHaveAttribute("aria-valuenow", "1080");
+  await expect.poll(async () => (await page.locator(".graph-list").boundingBox())!.width).toBeCloseTo(360, 0);
+  await expect(panel.getByRole("heading", { name: "제품 전략과 의사결정" })).toBeVisible();
+
+  await panel.getByRole("button", { name: "관리 패널 닫기" }).click();
+  await expect(separator).toHaveCount(0);
+  await document.click();
+  await expect(separator).toHaveAttribute("aria-valuenow", "1080");
+  await page.setViewportSize({ width: 920, height: 900 });
+  await expect(separator).toHaveAttribute("aria-valuenow", "560");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(separator).toHaveCount(0);
+  await expect(panel).toHaveAttribute("aria-modal", "true");
+});
+
 for (const viewport of viewports) {
   test.describe(`${viewport.width}px`, () => {
     test.use({ viewport });
