@@ -77,7 +77,7 @@ function MarkerConnections({ model, selected, disabled, onSelect }: { model: Mod
 }
 const initialFilters: Filters = { kind: "all", state: "all", cluster: null, sourceScope: null };
 export default function App() {
-  const [route, setRoute] = useState(() => parseLocation(window.location.search));
+  const [route, setRoute] = useState(() => parseLocation(window.location.search, window.location.hash));
   const positions = useMemo(() => new Positions(), [route.scope, route.q]);
   const routeRef = useRef(route); routeRef.current = route;
   const [session, setSession] = useState<Session | null>(null);
@@ -237,14 +237,26 @@ export default function App() {
   const syncRoute = (next: typeof route, replace = false) => {
     const current = routeRef.current;
     if ((!data || loading) && next.scope === current.scope && next.q === current.q && next.focus !== current.focus) setRefresh(v => v + 1);
-    window.history[replace ? "replaceState" : "pushState"](null, "", graphUrl(next.scope, next.q, next.focus));
+    window.history[replace ? "replaceState" : "pushState"](null, "", graphUrl(next.scope, next.q, next.focus, next.fragment));
     routeRef.current = next; setRoute(next);
   };
   useEffect(() => {
     const visibility = () => setVisible(document.visibilityState !== "hidden");
     const media = window.matchMedia("(prefers-reduced-motion: reduce)");
     const motion = () => setReduced(media.matches);
-    const pop = () => { if (busyRef.current || dirtyRef.current && !window.confirm("저장하지 않은 초안을 버리고 이동할까요?")) { window.history.pushState(null, "", graphUrl(routeRef.current.scope, routeRef.current.q, routeRef.current.focus)); return; } updatePurposeDirty(false); updateDirty(false); const next = parseLocation(window.location.search), current = routeRef.current; routeRef.current = next; setRoute(next); setInput(next.q); setNotice(""); if (next.scope !== current.scope || next.q !== current.q) setFilters(initialFilters); setPanel(next.focus ? "node" : null); setManaging(false); setMemoryItem(null); setRefresh(v => v + 1); setPanelEpoch(v => v + 1); };
+    const pop = () => {
+      const current = routeRef.current;
+      if (busyRef.current || dirtyRef.current && !window.confirm("저장하지 않은 초안을 버리고 이동할까요?")) {
+        window.history.pushState(null, "", graphUrl(current.scope, current.q, current.focus, current.fragment));
+        return;
+      }
+      updatePurposeDirty(false); updateDirty(false);
+      const next = parseLocation(window.location.search, window.location.hash);
+      routeRef.current = next; setRoute(next); setInput(next.q); setNotice("");
+      if (next.scope !== current.scope || next.q !== current.q) setFilters(initialFilters);
+      setPanel(next.focus ? "node" : null); setManaging(false); setMemoryItem(null);
+      setRefresh(v => v + 1); setPanelEpoch(v => v + 1);
+    };
     const beforeUnload = (event: BeforeUnloadEvent) => { if (dirtyRef.current || busyRef.current) event.preventDefault(); };
     document.addEventListener("visibilitychange", visibility); media.addEventListener("change", motion); window.addEventListener("popstate", pop); window.addEventListener("beforeunload", beforeUnload);
     return () => { document.removeEventListener("visibilitychange", visibility); media.removeEventListener("change", motion); window.removeEventListener("popstate", pop); window.removeEventListener("beforeunload", beforeUnload); };
@@ -280,7 +292,7 @@ export default function App() {
     if (loading || !data || data.refreshVersion !== refresh || !sameGraphLocation(data.location, routeRef.current) || !focus || data.model.nodes.some(node => node.id === focus) || heldSelection && dirtyRef.current) return;
     const preserveMemory = memoryDirty.current;
     setNotice(preserveMemory ? "기록을 다시 찾지 못했습니다. 입력 중인 초안은 유지했습니다." : "초점을 지정한 자료가 없거나 이 범위에서 찾을 수 없습니다.");
-    syncRoute({ ...routeRef.current, focus: null }, true);
+    syncRoute({ scope: route.scope, q: route.q, focus: null }, true);
     if (!preserveMemory) setPanel(null);
   }, [data, loading, route.focus, refresh, heldSelection]);
   useEffect(() => {
@@ -320,19 +332,20 @@ export default function App() {
     previous.current = undefined; setStored(null); setInput(""); setFilters(initialFilters); setPanel(null); setManaging(false); setMemoryItem(null); setNotice(""); setError("");
     syncRoute({ scope, q: "", focus: null });
   }
-  function choose(id: string) {
+  function choose(id: string, fragment?: string) {
     const discardCurrent = dirtyRef.current && (routeRef.current.focus === id || memoryId === id);
     if (busy || !confirmDiscard()) return;
     const node = data?.model.nodes.find(n => n.id === id);
     if (node?.kind === "folder") { fitFolder(id); return; }
     if (discardCurrent) setPanelEpoch(v => v + 1);
     setNotice(""); setManaging(false); setMemoryItem(null);
-    syncRoute({ ...route, focus: id }); openPanel("node");
+    syncRoute({ scope: route.scope, q: route.q, focus: id, fragment }); openPanel("node");
     if (!node) setRefresh(v => v + 1);
   }
   function changed(item: MemoryItem | null) {
     const id = item?.id ?? null;
-    syncRoute({ ...routeRef.current, focus: id }, true);
+    const { scope, q } = routeRef.current;
+    syncRoute({ scope, q, focus: id }, true);
     setMemoryItem(item); setManaging(false); setPanel(id ? "node" : "manage");
     setRefresh(v => v + 1); setPanelEpoch(v => v + 1); setNotice("");
   }
@@ -352,7 +365,7 @@ export default function App() {
   function startRecord() {
     if (busy || !confirmDiscard()) return;
     setPanelEpoch(v => v + 1);
-    syncRoute({ ...route, focus: null }); openPanel("manage");
+    syncRoute({ scope: route.scope, q: route.q, focus: null }); openPanel("manage");
   }
   function fitView(cluster = filters.cluster) {
     if (busy || !confirmDiscard()) return;
@@ -388,7 +401,8 @@ export default function App() {
   function closePanel(): boolean {
     if (busy || !confirmDiscard()) return false;
     const restoreFocus = !!panel && (panelElement.current?.contains(document.activeElement) || document.activeElement === separatorElement.current);
-    setPanel(null); setManaging(false); setMemoryItem(null); syncRoute({ ...routeRef.current, focus: null });
+    const { scope, q } = routeRef.current;
+    setPanel(null); setManaging(false); setMemoryItem(null); syncRoute({ scope, q, focus: null });
     if (restoreFocus) focusReturn.current = { kind: "panel", target: opener.current };
     return true;
   }
@@ -569,12 +583,12 @@ export default function App() {
         {editorSourceChanged && <p className="notice" role="status">지도에서 편집 중인 자료를 같은 위치로 확인하지 못했습니다. 초안은 유지했습니다. 원문을 다시 확인하거나 초안을 복사한 뒤 이동하세요.</p>}
         {panel === "manage" ? <><Memory visible={visible} managing key={`${route.scope}:manage:${panelEpoch}`} scope={route.scope} csrf={session.csrf} request={request} selectedId={null} onDirtyChange={updateMemoryDirty} onBusy={updateBusy} onCommit={changed} onNavigate={choose} onSubjectsChange={() => setRefresh(v => v + 1)} /><SyncPanel key={panelEpoch} visible={visible} /></> : !selected && !memorySeed ? <p className="empty">선택한 자료를 불러오는 중…</p> : <>
           {selected?.changed && <p className="notice">이전 조회 이후 기록이나 관계가 변경되었습니다.</p>}
-          {selected?.kind === "document" ? isNativeOriginal(selected) ? <OriginalDetail key={`${selected.id}:${panelEpoch}`} scope={selected.context_scope!} path={selected.context_path!} request={request} related={listNodes(relatedOriginals)} references={listNodes(references.filter(item => item.outgoing).map(item => item.node))} onNavigate={choose} csrf={session.csrf} onBusy={updateBusy} onChange={() => setRefresh(v => v + 1)} onDirtyChange={updateDirty} /> : <Documents visible={visible} managing={managing} key={`${route.scope}:${selected.id}:${panelEpoch}`} scope={route.scope} id={selected.id} csrf={session.csrf} allAreas={session.areas} request={request} onBusy={updateBusy} onChange={() => setRefresh(v => v + 1)} onNavigate={choose} contextScope={selected.context_scope} contextPath={selected.context_path} onDirtyChange={updateDirty} /> : selected?.kind === "memory" || memorySeed ? <Memory latestNode={selected} visible={visible} managing={managing} initialItem={memorySeed} key={`${route.scope}:${memoryId}:${panelEpoch}`} scope={route.scope} csrf={session.csrf} request={request} selectedId={memoryId} onDirtyChange={updateMemoryDirty} onBusy={updateBusy} onCommit={changed} onRecordRefresh={memoryRefreshed} onNavigate={choose} onSubjectsChange={() => setRefresh(v => v + 1)} /> : selected && <><div className="marker-overview"><h2>{selected.label}</h2><button onClick={() => fitView(selected.cluster)}>이 묶음 보기</button></div>{selected.kind === "subject" && <SubjectPurpose key={`${route.scope}:${selected.id}:${panelEpoch}:definition`} node={selected} scope={route.scope} csrf={session.csrf} request={request} visible={visible} disabled={busy} onBusy={updatePurposeBusy} onDirtyChange={updatePurposeDirty} onChange={() => setRefresh(v => v + 1)} />}{selected.kind === "subject" && <SubjectDelete key={selected.id} scope={route.scope} id={selected.id} label={selected.label} csrf={session.csrf} disabled={busy} onBusy={updateBusy} onDeleted={subjectDeleted} />}{data && <MarkerConnections model={data.model} selected={selected} disabled={busy} onSelect={choose} />}</>}
+          {selected?.kind === "document" ? isNativeOriginal(selected) ? <OriginalDetail key={`${selected.id}:${panelEpoch}`} scope={selected.context_scope!} path={selected.context_path!} fragment={route.fragment} request={request} related={listNodes(relatedOriginals)} references={listNodes(references.filter(item => item.outgoing).map(item => item.node))} onNavigate={choose} csrf={session.csrf} onBusy={updateBusy} onChange={() => setRefresh(v => v + 1)} onDirtyChange={updateDirty} /> : <Documents visible={visible} managing={managing} key={`${route.scope}:${selected.id}:${panelEpoch}`} scope={route.scope} id={selected.id} csrf={session.csrf} allAreas={session.areas} request={request} onBusy={updateBusy} onChange={() => setRefresh(v => v + 1)} onNavigate={choose} contextScope={selected.context_scope} contextPath={selected.context_path} onDirtyChange={updateDirty} /> : selected?.kind === "memory" || memorySeed ? <Memory latestNode={selected} visible={visible} managing={managing} initialItem={memorySeed} key={`${route.scope}:${memoryId}:${panelEpoch}`} scope={route.scope} csrf={session.csrf} request={request} selectedId={memoryId} onDirtyChange={updateMemoryDirty} onBusy={updateBusy} onCommit={changed} onRecordRefresh={memoryRefreshed} onNavigate={choose} onSubjectsChange={() => setRefresh(v => v + 1)} /> : selected && <><div className="marker-overview"><h2>{selected.label}</h2><button onClick={() => fitView(selected.cluster)}>이 묶음 보기</button></div>{selected.kind === "subject" && <SubjectPurpose key={`${route.scope}:${selected.id}:${panelEpoch}:definition`} node={selected} scope={route.scope} csrf={session.csrf} request={request} visible={visible} disabled={busy} onBusy={updatePurposeBusy} onDirtyChange={updatePurposeDirty} onChange={() => setRefresh(v => v + 1)} />}{selected.kind === "subject" && <SubjectDelete key={selected.id} scope={route.scope} id={selected.id} label={selected.label} csrf={session.csrf} disabled={busy} onBusy={updateBusy} onDeleted={subjectDeleted} />}{data && <MarkerConnections model={data.model} selected={selected} disabled={busy} onSelect={choose} />}</>}
           {selected?.kind === "document" && <details key={`${selected.id}:${panelEpoch}:context`} ref={documentContext} className="section document-context"><summary><span className="summary-terms"><span>목적 소속: {selected.subject_name ?? "미분류"}</span>{references.length > 0 && <span className="summary-count">원문 링크 {references.length}개</span>}</span></summary>
             <DocumentPurpose key={`${route.scope}:${selected.id}:${panelEpoch}:purpose`} node={selected} scope={route.scope} csrf={session.csrf} request={request} visible={visible} disabled={busy} onBusy={updatePurposeBusy} onDirtyChange={updatePurposeDirty} onChange={() => setRefresh(v => v + 1)} />
             {references.length > 0 && <details className="section source-references"><summary>원문 링크 · {references.length}개</summary><p className="hint">현재 조회된 자료 사이의 본문 링크입니다. 같은 목적이나 주장의 근거를 뜻하지 않습니다.</p><div className="compact-list">{references.map(({ node, outgoing }) => <button key={`${outgoing}:${node.id}`} disabled={busy} onClick={() => choose(node.id)}><span>{outgoing ? "원문 링크 →" : "← 이 원문을 참조한 자료"}</span><strong>{nodePresentation(node).title}</strong>{nodePresentation(node).subtitle && <small>{nodePresentation(node).subtitle}</small>}</button>)}</div></details>}
           </details>}
-          {managing && <p className="section node-permalink"><a href={graphUrl(route.scope, route.q, route.focus)}>이 자료 링크</a></p>}
+          {managing && <p className="section node-permalink"><a href={graphUrl(route.scope, route.q, route.focus, route.fragment)}>이 자료 링크</a></p>}
         </>}
       </aside>}
     </main>

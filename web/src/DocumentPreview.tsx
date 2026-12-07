@@ -1,4 +1,4 @@
-import { createContext, useContext, useId, useMemo, useRef } from "react";
+import { createContext, useContext, useEffect, useId, useMemo, useRef } from "react";
 import type { MouseEvent, ReactNode } from "react";
 import Markdown from "react-markdown";
 import type { Components } from "react-markdown";
@@ -7,7 +7,7 @@ import remarkGfm from "remark-gfm";
 import { fileName } from "./presentation";
 import AttachmentPreview, { type AttachmentMedia } from "./AttachmentPreview";
 
-type Props = { path: string; content: string | null; kind: "vault" | "context" | "git" | "record"; title?: string; generatedTitle?: boolean; preferTitle?: boolean; afterTitle?: ReactNode; bodyOverride?: ReactNode; resolveInternalLink?: (href: string) => (() => void) | undefined; resolveInternalDownload?: (href: string) => string | undefined; resolveInternalMedia?: (href: string) => AttachmentMedia | undefined };
+type Props = { path: string; content: string | null; fragment?: string; kind: "vault" | "context" | "git" | "record"; title?: string; generatedTitle?: boolean; preferTitle?: boolean; afterTitle?: ReactNode; bodyOverride?: ReactNode; resolveInternalLink?: (href: string) => (() => void) | undefined; resolveInternalDownload?: (href: string) => string | undefined; resolveInternalMedia?: (href: string) => AttachmentMedia | undefined };
 type Tree = { type: string; tagName?: string; value?: string; properties?: Record<string, unknown>; children?: Tree[] };
 const text = (node: Tree): string => node.value ?? String(node.properties?.alt ?? (node.children ?? []).map(text).join(""));
 const headingText = (node: Tree): string => node.tagName === "sup" ? "" : node.value ?? String(node.properties?.alt ?? (node.children ?? []).map(headingText).join(""));
@@ -124,10 +124,15 @@ function Reference({ value }: { value: string }) {
   return <span className="document-reference"> ({value || "주소 없음"} · {relative ? "이 원문 경로는 여기서 열 수 없습니다." : "열 수 없는 주소입니다."})</span>;
 }
 
-export default function DocumentPreview({ path, content, kind, title, generatedTitle, preferTitle, afterTitle, bodyOverride, resolveInternalLink, resolveInternalDownload, resolveInternalMedia }: Props) {
+export default function DocumentPreview({ path, content, fragment, kind, title, generatedTitle, preferTitle, afterTitle, bodyOverride, resolveInternalLink, resolveInternalDownload, resolveInternalMedia }: Props) {
   const namespace = `document-${useId()}`;
   const fallback = title ?? fileName(path);
   const preview = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (fragment && preview.current) {
+      findDocumentFragment(preview.current, fragment)?.scrollIntoView({ block: "start" });
+    }
+  }, [fragment]);
   const followFragment = (event: MouseEvent<HTMLAnchorElement>) => {
     event.preventDefault();
     const href = event.currentTarget.getAttribute("href");

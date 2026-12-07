@@ -12,8 +12,7 @@ type EditReceipt = { revision: number; content_digest: string; changed: boolean 
 const MAX_ORIGINAL_EDIT_BYTES = 1024 * 1024;
 const noRelated: GraphNode[] = [];
 // Match only returned outgoing reference targets; this grants no new read scope.
-function referenceTarget(scope: string, path: string, href: string): string | null {
-  const raw = href.split("#", 1)[0];
+function referenceTarget(scope: string, path: string, raw: string): string | null {
   if (!raw || raw.includes("?") || raw.split("/")[0].includes(":")) return null;
   let decoded: string;
   try { decoded = decodeURIComponent(raw); } catch { return null; }
@@ -33,7 +32,7 @@ const url = (kind: "history" | "version", scope: string, path: string, number?: 
   return `/api/context/${kind}?${params}`;
 };
 
-export default function OriginalDetail({ scope, path, request, related = noRelated, references = noRelated, onNavigate, csrf, onBusy, onChange, onDirtyChange }: { scope: string; path: string; request: Request; related?: GraphNode[]; references?: GraphNode[]; onNavigate?: (id: string) => void; csrf?: string; onBusy?: (busy: boolean) => void; onChange?: () => void; onDirtyChange?: (dirty: boolean) => void }) {
+export default function OriginalDetail({ scope, path, fragment, request, related = noRelated, references = noRelated, onNavigate, csrf, onBusy, onChange, onDirtyChange }: { scope: string; path: string; fragment?: string; request: Request; related?: GraphNode[]; references?: GraphNode[]; onNavigate?: (id: string, fragment?: string) => void; csrf?: string; onBusy?: (busy: boolean) => void; onChange?: () => void; onDirtyChange?: (dirty: boolean) => void }) {
   const [original, setOriginal] = useState<Original | null>(null), [readError, setReadError] = useState("");
   const [history, setHistory] = useState<History | null>(null), [historyError, setHistoryError] = useState("");
   const [selected, setSelected] = useState<Version | null>(null), [versionError, setVersionError] = useState("");
@@ -154,11 +153,13 @@ export default function OriginalDetail({ scope, path, request, related = noRelat
   const title = (selected ? selected.title : original?.title) || originalFilename(path);
   const markdown = /(\.md|\.markdown)$/i.test(path);
   const resolveInternalLink = useCallback((href: string) => {
-    const target = resolveRelativeContextPath(path, href);
-    const canonical = referenceTarget(scope, path, href);
+    const file = href.split("#", 1)[0];
+    const fragment = href.slice(file.length);
+    const target = resolveRelativeContextPath(path, file);
+    const canonical = referenceTarget(scope, path, file);
     const match = references.find(item => canonical === `${item.context_scope}/${item.context_path}`)
       ?? (target && related.find(item => item.context_scope === scope && item.context_path === target));
-    return match && onNavigate ? () => onNavigate(match.id) : undefined;
+    return match && onNavigate ? () => onNavigate(match.id, fragment.length > 1 ? fragment : undefined) : undefined;
   }, [path, related, references, scope, onNavigate]);
   const resolveInternalDownload = useCallback((href: string) => {
     const target = resolveRelativeContextFilePath(path, href);
@@ -194,7 +195,7 @@ export default function OriginalDetail({ scope, path, request, related = noRelat
   </>;
   const editor = <section className="section original-editor" aria-label="원문 편집"><label htmlFor="original-draft">원문 전체</label><textarea id="original-draft" value={draft} disabled={saving} onChange={event => setDraft(event.target.value)} spellCheck={false} rows={20} aria-describedby="original-draft-hint" /><p id="original-draft-hint" className="hint">{draftBytes.toLocaleString("ko-KR")} / {MAX_ORIGINAL_EDIT_BYTES.toLocaleString("ko-KR")} 바이트 · ⌘S 또는 Ctrl+S로 저장</p><div className="original-editor-actions"><button className="primary" disabled={!dirty || saving || !!conflict || draftBytes > MAX_ORIGINAL_EDIT_BYTES} onClick={() => void save()}>{saving ? "저장 중…" : "저장"}</button><button disabled={saving} onClick={cancel}>변경 취소</button></div></section>;
   return <section className="documents original-detail" aria-label="원문과 이력">
-    {markdown && showing !== undefined ? <DocumentPreview path={path} content={showing} kind="context" title={title} preferTitle afterTitle={controls} bodyOverride={editing ? editor : undefined} resolveInternalLink={resolveInternalLink} resolveInternalDownload={resolveInternalDownload} resolveInternalMedia={resolveInternalMedia} /> : <><h2>{title}</h2>{controls}{showing !== undefined && <OriginalText content={showing} />}</>}
+    {markdown && showing !== undefined ? <DocumentPreview path={path} content={showing} fragment={fragment} kind="context" title={title} preferTitle afterTitle={controls} bodyOverride={editing ? editor : undefined} resolveInternalLink={resolveInternalLink} resolveInternalDownload={resolveInternalDownload} resolveInternalMedia={resolveInternalMedia} /> : <><h2>{title}</h2>{controls}{showing !== undefined && <OriginalText content={showing} />}</>}
     {historyError && <p className="error" role="alert">이력 확인 실패: {historyError} <button onClick={reloadHistory}>다시 확인</button></p>}
     {history && <details className="section" aria-label="원문 이력"><summary>변경 이력</summary><div className="compact-list">{history.items.map(item => <button key={item.revision} disabled={baseline !== null} aria-pressed={(selected?.revision ?? original?.metadata.revision) === item.revision} onClick={() => void version(item.revision)}>버전 {item.revision} · {new Date(item.recorded_at * 1000).toLocaleString("ko-KR")}</button>)}</div>{history.next_before !== null && <button disabled={baseline !== null} onClick={() => void older(history.next_before!)}>이전 이력 더 보기</button>}</details>}
     {related.length > 0 && <section className="section related-materials" aria-label="연결된 자료"><h3>명시적으로 연결된 자료</h3><div className="compact-list">{related.map(item => <button key={item.id} onClick={() => onNavigate?.(item.id)}><strong>{nodePresentation(item).title}</strong><small>{nodePresentation(item).subtitle}</small></button>)}</div></section>}
