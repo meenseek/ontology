@@ -437,18 +437,21 @@ export function searchResults<T extends GraphNode>(nodes: T[], query: string): T
     return compare(a.id, b.id);
   });
 }
-export function parseLocation(search: string): { scope: Scope; q: string; focus: string | null } {
+export function parseLocation(search: string, hash = ""): { scope: Scope; q: string; focus: string | null; fragment?: string } {
   const params = new URLSearchParams(search);
   const q = params.get("q") ?? "";
-  const focus = params.get("focus");
-  return { scope: params.get("scope") === "meenseek" ? "meenseek" : "personal", q: [...q.replaceAll("\0", "")].slice(0, 120).join(""), focus: focus && /^(e_[a-f\d]{64}|[mpc]_[a-f\d-]{36}|t_[1-9]\d*|a_[a-z-]+)$/.test(focus) ? focus : null };
+  const scope: Scope = params.get("scope") === "meenseek" ? "meenseek" : "personal";
+  const requestedFocus = params.get("focus");
+  const focus = requestedFocus && /^(e_[a-f\d]{64}|[mpc]_[a-f\d-]{36}|t_[1-9]\d*|a_[a-z-]+)$/.test(requestedFocus) ? requestedFocus : null;
+  const route = { scope, q: [...q.replaceAll("\0", "")].slice(0, 120).join(""), focus };
+  return focus && hash.startsWith("#") && hash.length > 1 ? { ...route, fragment: hash } : route;
 }
 export function sameGraphLocation(a: ReturnType<typeof parseLocation>, b: ReturnType<typeof parseLocation>): boolean {
   return a.scope === b.scope && a.q === b.q && a.focus === b.focus;
 }
-export function graphUrl(scope: Scope, q = "", focus: string | null = null): string {
+export function graphUrl(scope: Scope, q = "", focus: string | null = null, fragment = ""): string {
   const params = new URLSearchParams({ scope });
   if (q) params.set("q", q);
   if (focus) params.set("focus", focus);
-  return `/?${params}`;
+  return `/?${params}${focus ? fragment : ""}`;
 }

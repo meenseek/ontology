@@ -54,7 +54,19 @@ test("all context read helpers display the pending message for HTTP 409", () => 
 // jsdom is an existing, pinned development dependency; it does not render a map.
 // @ts-expect-error jsdom intentionally has no additional @types dependency here.
 import { JSDOM, VirtualConsole } from "jsdom";
-import type { GraphNode, Snapshot } from "./graph";
+import { graphUrl, parseLocation, sameGraphLocation, type GraphNode, type Snapshot } from "./graph";
+
+test("a source heading persists in the URL without changing the graph request", () => {
+  const focus = "e_" + "1".repeat(64);
+  const fragment = "#" + encodeURIComponent("지원-현황");
+  const url = new URL(graphUrl("personal", "원문", focus, fragment), "http://localhost");
+  const target = parseLocation(url.search, url.hash);
+  assert.equal(target.fragment, fragment);
+  assert.equal(target.focus, focus);
+  assert.ok(sameGraphLocation(target, parseLocation(url.search)));
+  assert.equal(new URL(graphUrl("personal", "원문", null, fragment), url).hash, "");
+  assert.equal(parseLocation("?scope=personal", fragment).fragment, undefined);
+});
 
 for (const width of [1440, 390]) test(`original draft survives missing graph and recovers conflict at ${width}px`, { timeout: 15000 }, async () => {
   const errors: string[] = [], saved = new Map<string, PropertyDescriptor | undefined>();
