@@ -5251,16 +5251,18 @@ impl HarnessEngine {
                 .cmp(&right.source)
                 .then_with(|| left.relative_path.cmp(&right.relative_path))
         });
-        finalize_role_bundle(
-            &resolved.resolved_plan_digest,
-            role,
-            control_head.clone(),
-            documents.clone(),
-            control_tail.clone(),
-            &resolved.plan.review_artifacts,
-            max_role_bundle_bytes,
-        )?;
         if let Some(bundle) = context_bundle {
+            // Check mandatory inputs before trying optional sections. Without
+            // retrieval the final bundle below already performs this check.
+            finalize_role_bundle(
+                &resolved.resolved_plan_digest,
+                role,
+                control_head.clone(),
+                documents.clone(),
+                control_tail.clone(),
+                &resolved.plan.review_artifacts,
+                max_role_bundle_bytes,
+            )?;
             let mut selected_retrieval = 0_usize;
             let mut covered_retrieval = 0_usize;
             for document in &bundle.documents {
