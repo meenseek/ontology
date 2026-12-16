@@ -85,6 +85,7 @@ for (const width of [1440, 390]) test(`original draft survives missing graph and
   w.confirm = () => { confirmations++; return permitDiscard; };
   Object.defineProperty(w.document, "visibilityState", { configurable: true, get: () => visible ? "visible" : "hidden" });
   let content = "# 합성 원문\n\n기존 내용", revision = 1, present = true, sourcePath = "synthetic/original.md", graphCalls = 0, writes = 0, readFailure = false, restoreAfterWrite = false;
+  let historyReads = 0, bodyReads = 0, saveDuringRead = false;
   const draft = "# 합성 원문\n\n보존할 초안", digest = () => `revision-${revision}`;
   let currentId = "e_1111111111111111111111111111111111111111111111111111111111111111";
   const node = (): GraphNode => ({ id: currentId, scope: "personal", kind: "document", label: "합성 원문", context_scope: "personal", context_path: sourcePath, source_kind: "original", status: "ok", present: true, current: true });
@@ -97,9 +98,25 @@ for (const width of [1440, 390]) test(`original draft survives missing graph and
     const url = new URL(String(input), w.location.href);
     assert.equal(url.origin, "http://localhost", "synthetic requests never leave this test");
     if (url.pathname === "/api/session") return json({ csrf: "synthetic-only", areas: [] });
-    if (url.pathname === "/api/graph") { if (++graphCalls === 1) await first; return json(snapshot(url.searchParams.get("focus"))); }
-    if (url.pathname === "/api/context/history") return json({ items: [], next_before: null });
+    if (url.pathname === "/api/graph") {
+      if (++graphCalls === 1) await first;
+      const graph = snapshot(url.searchParams.get("focus"));
+      if (content.includes("[상세](detail.md)")) {
+        const id = "e_" + "3".repeat(64);
+        graph.nodes.push({ ...node(), id, context_path: "synthetic/detail.md", label: "연결된 원문" });
+        graph.links.push({ source: currentId, target: id, kind: "reference", current: true });
+      }
+      return json(graph);
+    }
+    if (url.pathname === "/api/context/history") {
+      historyReads++;
+      return json({ items: [{ revision, recorded_at: 1, content_digest: digest() }], next_before: null });
+    }
     if (url.pathname === "/api/context/read") {
+      bodyReads++;
+      if (saveDuringRead) {
+        saveDuringRead = false; revision++; content += "\n| 다 | C | 지원 | — |";
+      }
       assert.equal(url.searchParams.get("path"), "synthetic/original.md", "dirty editor retains its exact source identity");
       return readFailure ? json({}, 409) : json(original());
     }
@@ -169,6 +186,36 @@ for (const width of [1440, 390]) test(`original draft survives missing graph and
     await until(() => !textarea() && w.document.querySelector(".galaxy")?.getAttribute("aria-busy") === "false" && w.document.querySelector(".original-detail")?.textContent?.includes("지도 갱신 뒤에도 선택을 유지할 저장") === true, "successful save waits for its own refreshed graph before missing-selection cleanup");
     assert.equal(new URLSearchParams(w.location.search).get("focus"), currentId); assert.equal(writes, 3);
     assert.ok(!w.document.querySelector(".management-panel")!.textContent!.includes("초점을 지정한 자료가 없거나"), "pre-save missing data cannot cancel a successful save's new selection");
+    const focus = () => w.dispatchEvent(new w.Event("focus"));
+    const summary = () => w.document.querySelector('[aria-label="지원 현황 요약"]')?.textContent;
+    const initialReads = historyReads;
+    focus(); assert.equal(historyReads, initialReads, "ordinary documents have no summary watcher");
+    button("편집").click(); await until(() => !!textarea(), "edit ledger");
+    enter("# 합성 원문\n\n## 지원 현황\n\n| 회사 | 공고 | 상태 | 지원일 |\n| --- | --- | --- | --- |\n| 가 | A | 지원 | — |");
+    await until(() => !button("저장").disabled, "save ledger");
+    button("저장").click();
+    await until(() => summary()?.includes("총 1건") === true, "summary reflects verified save");
+    const reads = bodyReads, checks = historyReads, graphs = graphCalls;
+    focus(); focus();
+    await until(() => historyReads > checks, "focus checks revision");
+    assert.equal(historyReads, checks + 1); assert.equal(bodyReads, reads); assert.equal(graphCalls, graphs);
+    revision++; content = content.replace("| 지원 |", "| 서류통과 |") + "\n| 나 | B | 보류 | — |";
+    readFailure = true; focus();
+    await until(() => !!w.document.querySelector(".original-detail")?.textContent?.includes("최신 지원 현황"), "failed refresh shows stale notice");
+    assert.match(summary()!, /총 1건/);
+    readFailure = false; await refreshGraph();
+    await until(() => summary()?.includes("총 2건") === true, "external changes refresh on return");
+    assert.match(summary()!, /서류통과1건/); assert.match(summary()!, /보류1건/);
+    content = content.replace("| 나 | B |", "| 나 | [상세](detail.md) |");
+    revision++; saveDuringRead = true; focus();
+    await until(() => summary()?.includes("총 3건") === true &&
+      w.document.querySelector('[aria-label="원문 이력"] [aria-pressed="true"]')?.textContent?.startsWith(`버전 ${revision} ·`) === true, "concurrent save refreshes both summary and history");
+    await until(() => w.document.querySelector("table .document-internal-link")?.textContent === "상세", "new application links resolve without switching tabs");
+    button("편집").click(); await until(() => !!textarea(), "edit refreshed content");
+    enter("남길 내용"); await until(() => !button("저장").disabled, "draft open");
+    const frozen = historyReads;
+    revision++; focus(); await refreshGraph();
+    assert.equal(historyReads, frozen); assert.equal(textarea()?.value, "남길 내용");
     assert.deepEqual(errors, []);
   } finally {
     root.unmount(); await new Promise(resolve => setTimeout(resolve, 30)); w.close();

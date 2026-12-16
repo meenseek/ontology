@@ -7,16 +7,28 @@ import remarkGfm from "remark-gfm";
 import { fileName } from "./presentation";
 import AttachmentPreview, { type AttachmentMedia } from "./AttachmentPreview";
 
-type Props = { path: string; content: string | null; fragment?: string; kind: "vault" | "context" | "git" | "record"; title?: string; generatedTitle?: boolean; preferTitle?: boolean; afterTitle?: ReactNode; bodyOverride?: ReactNode; resolveInternalLink?: (href: string) => (() => void) | undefined; resolveInternalDownload?: (href: string) => string | undefined; resolveInternalMedia?: (href: string) => AttachmentMedia | undefined };
-type Tree = { type: string; tagName?: string; value?: string; properties?: Record<string, unknown>; children?: Tree[] };
+type Props = { path: string; content: string | null; fragment?: string; kind: "vault" | "context" | "git" | "record"; title?: string; generatedTitle?: boolean; preferTitle?: boolean; afterTitle?: ReactNode; bodyOverride?: ReactNode; watchSummary?: () => () => void; resolveInternalLink?: (href: string) => (() => void) | undefined; resolveInternalDownload?: (href: string) => string | undefined; resolveInternalMedia?: (href: string) => AttachmentMedia | undefined };
+type HeaderData = { applicationCounts?: Map<string, number> };
+type Tree = { type: string; tagName?: string; value?: string; properties?: Record<string, unknown>; children?: Tree[]; data?: unknown };
 const text = (node: Tree): string => node.value ?? String(node.properties?.alt ?? (node.children ?? []).map(text).join(""));
 const headingText = (node: Tree): string => node.tagName === "sup" ? "" : node.value ?? String(node.properties?.alt ?? (node.children ?? []).map(headingText).join(""));
 const comparableTitle = (value: string) => value.replace(/\s+/g, " ").trim();
 // Stable renderers preserve the editor's focus while its draft changes.
-const DocumentLayoutContext = createContext<Pick<Props, "afterTitle" | "bodyOverride">>({});
-const DocumentHeader: Components["header"] = ({ node: _node, children, ...props }) => {
-  const { afterTitle } = useContext(DocumentLayoutContext);
-  return <header {...props}>{children}{afterTitle}</header>;
+const DocumentLayoutContext = createContext<Pick<Props, "afterTitle" | "bodyOverride" | "watchSummary">>({});
+const DocumentHeader: Components["header"] = ({ node, children, ...props }) => {
+  const { afterTitle, bodyOverride, watchSummary } = useContext(DocumentLayoutContext);
+  const counts = bodyOverride === undefined ? (node?.data as HeaderData | undefined)?.applicationCounts : undefined;
+  const watch = counts ? watchSummary : undefined;
+  useEffect(() => watch?.(), [watch]);
+  return <header {...props}>{children}{afterTitle}
+    {counts && <section className="application-summary" aria-label="지원 현황 요약">
+      <div>지원 현황 <strong>총 {[...counts.values()].reduce((sum, n) => sum + n, 0)}건</strong></div>
+      <dl>{[...counts].map(([status, count]) =>
+        <div key={status}><dt>{status}</dt><dd>{count}건</dd></div>
+      )}</dl>
+      <small>표에 기록한 모든 공고 기준 · 보류 및 철회 포함</small>
+    </section>}
+  </header>;
 };
 const DocumentBody: Components["div"] = ({ node, children, ...props }) => {
   const { bodyOverride } = useContext(DocumentLayoutContext);
@@ -62,6 +74,30 @@ function documentHeading({ fallback, kind, generatedTitle, preferTitle }: { fall
   };
 }
 
+// Read the same GFM rows that are rendered. Ignore examples and dated retrospectives.
+function applicationCounts(children: Tree[]) {
+  const heading = children.findIndex(node => node.tagName === "h2" && headingText(node).trim() === "지원 현황");
+  if (heading < 0) return;
+  for (const node of children.slice(heading + 1)) {
+    if (node.tagName === "h1" || node.tagName === "h2") return;
+    if (node.tagName !== "table") continue;
+    const header = node.children?.find(child => child.tagName === "thead");
+    const columns = header?.children?.find(child => child.tagName === "tr")?.children
+      ?.filter(child => child.tagName === "th").map(cell => text(cell).trim());
+    if (!columns || !["회사", "공고", "상태", "지원일"].every(name => columns.includes(name))) continue;
+    const statusColumn = columns.indexOf("상태");
+    const counts = new Map<string, number>();
+    const body = node.children?.find(child => child.tagName === "tbody");
+    for (const row of body?.children ?? []) {
+      if (row.tagName !== "tr") continue;
+      const cell = row.children?.filter(child => child.tagName === "td")[statusColumn];
+      const status = (cell && text(cell).trim()) || "미기재";
+      counts.set(status, (counts.get(status) ?? 0) + 1);
+    }
+    return counts;
+  }
+}
+
 /** Keep the authored title and its anchors while the document body changes modes. */
 function documentLayout({ fallback, enabled }: { fallback: string; enabled: boolean }) {
   return (tree: Tree) => {
@@ -71,7 +107,7 @@ function documentLayout({ fallback, enabled }: { fallback: string; enabled: bool
     if (index < 0) return;
     const [title] = children.splice(index, 1);
     tree.children = [
-      { type: "element", tagName: "header", properties: { className: ["document-header"] }, children: [title] },
+      { type: "element", tagName: "header", properties: { className: ["document-header"] }, data: { applicationCounts: applicationCounts(children) }, children: [title] },
       { type: "element", tagName: "div", properties: { className: ["document-body"] }, children },
     ];
   };
@@ -124,7 +160,7 @@ function Reference({ value }: { value: string }) {
   return <span className="document-reference"> ({value || "주소 없음"} · {relative ? "이 원문 경로는 여기서 열 수 없습니다." : "열 수 없는 주소입니다."})</span>;
 }
 
-export default function DocumentPreview({ path, content, fragment, kind, title, generatedTitle, preferTitle, afterTitle, bodyOverride, resolveInternalLink, resolveInternalDownload, resolveInternalMedia }: Props) {
+export default function DocumentPreview({ path, content, fragment, kind, title, generatedTitle, preferTitle, afterTitle, bodyOverride, watchSummary, resolveInternalLink, resolveInternalDownload, resolveInternalMedia }: Props) {
   const namespace = `document-${useId()}`;
   const fallback = title ?? fileName(path);
   const preview = useRef<HTMLDivElement>(null);
@@ -181,7 +217,7 @@ export default function DocumentPreview({ path, content, fragment, kind, title, 
   if (kind !== "record" && !/\.(md|markdown)$/i.test(path)) return <section className="document-content" aria-label="원문"><h1 className="document-title">{fallback}</h1>{content.trim() ? <pre className="source-text">{content}</pre> : <p className="hint">원문이 비어 있습니다.</p>}</section>;
   return <section className="document-content">
     <div className="document-preview" ref={preview} aria-label="문서 미리보기">
-      {content.trim() ? <DocumentLayoutContext.Provider value={{ afterTitle, bodyOverride }}>{rendered}</DocumentLayoutContext.Provider> : hasLayout ? <><header className="document-header"><h1>{fallback}</h1>{afterTitle}</header>{bodyOverride ?? <p className="hint">원문이 비어 있습니다.</p>}</> : <><h1>{fallback}</h1><p className="hint">원문이 비어 있습니다.</p></>}
+      {content.trim() ? <DocumentLayoutContext.Provider value={{ afterTitle, bodyOverride, watchSummary }}>{rendered}</DocumentLayoutContext.Provider> : hasLayout ? <><header className="document-header"><h1>{fallback}</h1>{afterTitle}</header>{bodyOverride ?? <p className="hint">원문이 비어 있습니다.</p>}</> : <><h1>{fallback}</h1><p className="hint">원문이 비어 있습니다.</p></>}
     </div>
   </section>;
 }

@@ -5,6 +5,26 @@ import DocumentPreview, { findDocumentFragment, resolveRelativeContextFilePath, 
 
 const render = (content: string | null, path = "notes.md", kind: "git" | "vault" = "git") => renderToStaticMarkup(<DocumentPreview path={path} content={content} kind={kind} />);
 const preview = (content: string, path?: string, kind?: "git" | "vault") => render(content, path, kind);
+
+test("application overview follows the rendered status column and stays out of unrelated sections", () => {
+  const table = "| 공고 | 지원일 | 상태 | 회사 |\n| --- | --- | --- | --- |";
+  const rows = "| A | — | **지원** | 가 |\n| B | — | 면접 조율 | 가 |\n| C | — | 지원 | 나 |\n| D | — | | 다 |";
+  const overview = (body: string, editing = false) => renderToStaticMarkup(
+    <DocumentPreview path="sample.md" kind="context" title="기록" preferTitle afterTitle={<span>도구</span>}
+      bodyOverride={editing ? <textarea /> : undefined} content={`# 기록\n\n${body}`} />
+  );
+  const ledger = `## 지원 현황\n\n${table}\n${rows}`;
+  const result = overview(`${ledger}\n\n## 복기\n\n${table}\n${rows}`);
+  assert.match(result, /총 4건/);
+  assert.match(result, /<dt>지원<\/dt><dd>2건/);
+  assert.match(result, /<dt>면접 조율<\/dt><dd>1건/);
+  assert.match(result, /<dt>미기재<\/dt><dd>1건/);
+  assert.ok(result.indexOf("총 4건") < result.indexOf("<table"));
+  assert.match(overview(`## 지원 현황\n\n${table}`), /총 0건/);
+  assert.doesNotMatch(overview(ledger, true), /지원 현황 요약/);
+  assert.doesNotMatch(overview(`## 지원 현황\n\n## 복기\n\n${table}\n${rows}`), /지원 현황 요약/);
+  assert.doesNotMatch(overview(ledger.replace("지원일", "담당자")), /지원 현황 요약/);
+});
 const decode = (value: string) => value.replace(/&quot;/g, '"').replace(/&#x27;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
 function attributes(tag: string): Record<string, string> {
   return Object.fromEntries([...tag.matchAll(/([\w-]+)="([^"]*)"/g)].map(match => [match[1], decode(match[2])]));

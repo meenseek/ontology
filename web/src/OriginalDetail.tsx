@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
 import { OriginalText, contextUrl, editorContent, editorDraft, editorNewlines, failure, originalFilename, type ContextItem } from "./Original";
 import DocumentPreview, { resolveRelativeContextFilePath, resolveRelativeContextPath } from "./DocumentPreview";
 import type { GraphNode, Request } from "./graph";
@@ -43,6 +43,7 @@ export default function OriginalDetail({ scope, path, fragment, request, related
   const conflictRequest = useRef<AbortController | null>(null);
   const versionRequest = useRef<AbortController | null>(null), olderRequest = useRef<AbortController | null>(null), historyRequest = useRef<AbortController | null>(null);
   const [refresh, setRefresh] = useState(0);
+  const [summaryStale, setSummaryStale] = useState(false);
   const newlines = editorNewlines(baseline?.content ?? original?.content ?? "");
   const dirty = baseline !== null && (draft !== editorDraft(baseline.content) || conflict !== null);
   const editAllowed = !!csrf && scope !== "profile" && /\.(md|markdown)$/i.test(path) && newlines !== null && (original?.metadata.byte_len ?? 0) <= MAX_ORIGINAL_EDIT_BYTES;
@@ -60,13 +61,54 @@ export default function OriginalDetail({ scope, path, fragment, request, related
     const controller = new AbortController();
     versionRequest.current?.abort(); olderRequest.current?.abort(); historyRequest.current?.abort(); conflictRequest.current?.abort();
     setOriginal(null); setReadError(""); setHistory(null); setHistoryError(""); setSelected(null); setVersionError(""); setLoadingVersion(false); setEditing(false); setBaseline(null); setDraft(""); setSaveError(""); setSaveNotice("");
-    setConflict(null);
+    setConflict(null); setSummaryStale(false);
     request<Original>(contextUrl("read", scope, path), { signal: controller.signal }).then(value => {
       if (!controller.signal.aborted) setOriginal(value);
     }).catch(error => { if (!controller.signal.aborted) setReadError(failure(error, true)); });
     reloadHistory();
     return () => { controller.abort(); versionRequest.current?.abort(); olderRequest.current?.abort(); historyRequest.current?.abort(); conflictRequest.current?.abort(); };
   }, [scope, path, request, refresh]);
+  // Only an open, current summary needs to detect changes from another writer.
+  const revision = original?.metadata.revision;
+  const refreshReferences = useEffectEvent(() => onChange?.());
+  const watchSummary = useCallback(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    let checking = false;
+    async function check() {
+      if (checking || document.visibilityState === "hidden" || !revision) return;
+      checking = true;
+      try {
+        const latest = await request<History>(url("history", scope, path), { signal });
+        if (signal.aborted) return;
+        const head = latest.items[0];
+        if (!head || head.revision < revision) throw new Error("최신 버전을 확인할 수 없습니다.");
+        if (head.revision > revision) {
+          const current = await request<Original>(contextUrl("read", scope, path), { signal });
+          if (signal.aborted) return;
+          if (current.metadata.revision < head.revision) throw new Error("새 원문을 불러오지 못했습니다.");
+          // A second save may land between the history check and the body read.
+          historyRequest.current?.abort(); olderRequest.current?.abort();
+          setOriginal(current); setSaveNotice(""); setHistoryError("");
+          if (current.metadata.revision === head.revision) setHistory(latest);
+          else reloadHistory();
+          refreshReferences();
+        }
+        setSummaryStale(false);
+      } catch {
+        if (!signal.aborted) setSummaryStale(true);
+      } finally { checking = false; }
+    }
+    const timer = window.setInterval(check, 30_000);
+    document.addEventListener("visibilitychange", check);
+    window.addEventListener("focus", check);
+    return () => {
+      controller.abort(); window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", check);
+      window.removeEventListener("focus", check);
+    };
+  }, [scope, path, request, revision]);
+  const followSummary = !selected && !loadingVersion && !baseline && !saving;
   async function older(before: number) {
     olderRequest.current?.abort();
     const controller = new AbortController(); olderRequest.current = controller;
@@ -130,7 +172,7 @@ export default function OriginalDetail({ scope, path, fragment, request, related
       const receipt = await request<EditReceipt>("/api/context/edit", { method: "POST", headers: { "content-type": "application/json", "x-csrf-token": csrf }, body: JSON.stringify({ scope, path, expected_revision: baseline.metadata.revision, expected_digest: baseline.metadata.content_digest, content: submitted }) });
       const current = await request<Original>(contextUrl("read", scope, path));
       if (current.metadata.revision !== receipt.revision || current.metadata.content_digest !== receipt.content_digest || current.content !== submitted) throw new Error("저장 후 원문 재조회가 일치하지 않습니다. 초안을 유지했습니다.");
-      setOriginal(current); setSelected(null); setBaseline(null); setDraft(editorDraft(submitted)); setEditing(false); setSaveNotice(receipt.changed ? "원문을 저장하고 다시 확인했습니다." : "현재 원문과 같습니다.");
+      setOriginal(current); setSummaryStale(false); setSelected(null); setBaseline(null); setDraft(editorDraft(submitted)); setEditing(false); setSaveNotice(receipt.changed ? "원문을 저장하고 다시 확인했습니다." : "현재 원문과 같습니다.");
       onDirtyChange?.(false);
       reloadHistory();
       verified = true;
@@ -192,10 +234,11 @@ export default function OriginalDetail({ scope, path, fragment, request, related
     {loadingVersion && <p role="status">버전 원문을 불러오는 중…</p>}
     {versionError && <p className="error" role="alert">{versionError}</p>}
     {selected && <p className="notice">버전 {selected.revision} 원문 · 이전 버전은 읽기만 가능합니다. 첨부 링크는 현재 원본을 다운로드합니다.</p>}
+    {followSummary && summaryStale && <p className="notice" role="status">최신 지원 현황을 확인하지 못했습니다. 마지막으로 읽은 내용을 표시하며 자동으로 다시 확인합니다.</p>}
   </>;
   const editor = <section className="section original-editor" aria-label="원문 편집"><label htmlFor="original-draft">원문 전체</label><textarea id="original-draft" value={draft} disabled={saving} onChange={event => setDraft(event.target.value)} spellCheck={false} rows={20} aria-describedby="original-draft-hint" /><p id="original-draft-hint" className="hint">{draftBytes.toLocaleString("ko-KR")} / {MAX_ORIGINAL_EDIT_BYTES.toLocaleString("ko-KR")} 바이트 · ⌘S 또는 Ctrl+S로 저장</p><div className="original-editor-actions"><button className="primary" disabled={!dirty || saving || !!conflict || draftBytes > MAX_ORIGINAL_EDIT_BYTES} onClick={() => void save()}>{saving ? "저장 중…" : "저장"}</button><button disabled={saving} onClick={cancel}>변경 취소</button></div></section>;
   return <section className="documents original-detail" aria-label="원문과 이력">
-    {markdown && showing !== undefined ? <DocumentPreview path={path} content={showing} fragment={fragment} kind="context" title={title} preferTitle afterTitle={controls} bodyOverride={editing ? editor : undefined} resolveInternalLink={resolveInternalLink} resolveInternalDownload={resolveInternalDownload} resolveInternalMedia={resolveInternalMedia} /> : <><h2>{title}</h2>{controls}{showing !== undefined && <OriginalText content={showing} />}</>}
+    {markdown && showing !== undefined ? <DocumentPreview path={path} content={showing} fragment={fragment} kind="context" title={title} preferTitle afterTitle={controls} bodyOverride={editing ? editor : undefined} watchSummary={followSummary ? watchSummary : undefined} resolveInternalLink={resolveInternalLink} resolveInternalDownload={resolveInternalDownload} resolveInternalMedia={resolveInternalMedia} /> : <><h2>{title}</h2>{controls}{showing !== undefined && <OriginalText content={showing} />}</>}
     {historyError && <p className="error" role="alert">이력 확인 실패: {historyError} <button onClick={reloadHistory}>다시 확인</button></p>}
     {history && <details className="section" aria-label="원문 이력"><summary>변경 이력</summary><div className="compact-list">{history.items.map(item => <button key={item.revision} disabled={baseline !== null} aria-pressed={(selected?.revision ?? original?.metadata.revision) === item.revision} onClick={() => void version(item.revision)}>버전 {item.revision} · {new Date(item.recorded_at * 1000).toLocaleString("ko-KR")}</button>)}</div>{history.next_before !== null && <button disabled={baseline !== null} onClick={() => void older(history.next_before!)}>이전 이력 더 보기</button>}</details>}
     {related.length > 0 && <section className="section related-materials" aria-label="연결된 자료"><h3>명시적으로 연결된 자료</h3><div className="compact-list">{related.map(item => <button key={item.id} onClick={() => onNavigate?.(item.id)}><strong>{nodePresentation(item).title}</strong><small>{nodePresentation(item).subtitle}</small></button>)}</div></section>}
