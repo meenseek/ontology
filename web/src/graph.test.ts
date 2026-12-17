@@ -6,7 +6,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { Positions, compactSlots, fixPosition } from "./positions.ts";
 import { separateDiscs } from "./clearance.ts";
 import { PerspectiveCamera, Vector3 } from "three";
-import { active, constellationView, denseConstellationCores, diagramLinks, expandedCoreCameraFrame, graphUrl, isNativeOriginal, knowledge, linkKey, listNodes, nativeFolders, overviewLinkKeys, parseLocation, reconcile, relatedKnowledge, sameGraphLocation, searchResults, stateName, visibleClusterOptions, visibleGraph, visualSatellites } from "./graph.ts";
+import { active, constellationView, denseConstellationCores, diagramLinks, documentReferences, expandedCoreCameraFrame, graphUrl, isNativeOriginal, knowledge, linkKey, listNodes, nativeFolders, overviewLinkKeys, parseLocation, prepareGraphNavigation, reconcile, relatedKnowledge, sameGraphLocation, searchResults, stateName, visibleGraph, visualSatellites } from "./graph.ts";
 import { nucleusLabelIds, nucleusLevel, nucleusView } from "./nuclei.ts";
 import type { GraphLink, GraphNode, Snapshot } from "./graph.ts";
 import { labelLeader, leaderHitsBox, leadersCross, visibleLabels, type LabelBox, type ProjectedLabel } from "./presentation.ts";
@@ -86,7 +86,7 @@ test("stored purposes retain identity across names, missing markers, removed fir
   assert.equal(after.clusters.find(cluster => cluster.id === group)!.label, "바뀐 이름");
   assert.equal(after.clusters.find(cluster => cluster.id === group)!.totalKnowledge, 8);
   assert.equal(after.nodes.find(node => node.id === "new")!.cluster, "meenseek:item:new");
-  const options = visibleClusterOptions(after, { kind: "knowledge", state: "all", cluster: null });
+  const options = prepareGraphNavigation(after, { kind: "knowledge", state: "all" }).options().clusters;
   assert.equal(options.listed[0].knowledge, 1);
   assert.equal(options.listed[0].totalKnowledge, 8, "full membership is not a filtered count");
 });
@@ -229,7 +229,7 @@ test("native folder ancestry is structural and cannot replace relationship commu
   const subfolder = visibleGraph(overlay, { kind: "knowledge", state: "all", cluster: null, folder: parent.id });
   assert.deepEqual(subfolder.nodes.map(node => node.id), ["a", "b"]);
   assert.equal(subfolder.links.length, 0, "siblings have only structural membership");
-  assert.deepEqual(visibleClusterOptions(overlay, { kind: "all", state: "all", cluster: null }), visibleClusterOptions(model, { kind: "all", state: "all", cluster: null }));
+  assert.deepEqual(prepareGraphNavigation(overlay, { kind: "all", state: "all" }).options().clusters, prepareGraphNavigation(model, { kind: "all", state: "all" }).options().clusters);
   assert.deepEqual(overlay, reconcile({ ...input, nodes: [...nodes].reverse(), links: [...input.links].reverse() }, undefined, true));
   assert.deepEqual(overlay.nodes, reconcile(input, overlay, true).nodes, "refresh retains unchanged points");
 });
@@ -3331,4 +3331,49 @@ test("label geometry caches never retain another projection or obstacle state", 
   obstacles.push({ id: "chrome", left: before[0].left, top: before[0].top, right: before[0].right, bottom: before[0].bottom });
   assert.notDeepEqual(layout(), before, "the current control footprint invalidates old positions");
   obstacles.length = 0; assert.deepEqual(layout(), before);
+});
+
+test("document references keep one row per direction without editing the graph", () => {
+  const nodes = ["a", "b", "c"].map(id => ({ id } as ReturnType<typeof reconcile>["nodes"][number]));
+  const links = [
+    { source: "a", target: "b", kind: "reference", current: true },
+    { source: "a", target: "b", kind: "reference", current: false },
+    { source: "b", target: "a", kind: "reference", current: true },
+    { source: "a", target: "c", kind: "related", current: true },
+    { source: "a", target: "c", kind: "reference", current: true },
+    { source: "a", target: "missing", kind: "reference", current: true },
+  ] as const;
+  const model = { nodes, links: [...links] };
+  assert.deepEqual(documentReferences(model, "a"), [
+    { node: nodes[1], outgoing: true }, { node: nodes[1], outgoing: false }, { node: nodes[2], outgoing: true },
+  ]);
+  assert.deepEqual(model.links, links);
+});
+
+
+test("map selection and independent explorer options share kind, state and source scope without hiding empty folder identity", () => {
+  const native = (id: string, folder: string, subject: string, scope = "personal", current = true): GraphNode =>
+    ({ ...doc(id), context_scope: scope, context_path: `${folder}/${id}.md`, subject_id: subject, subject_name: subject, current });
+  const model = reconcile(snapshot([
+    native("alpha", "a", "p1"), native("beta", "b", "p2"), native("stale", "a", "p1", "personal", false),
+    native("other-scope", "a", "p3", "work/common"), memory("different-kind"),
+  ]), undefined, true, "purpose");
+  const base = { kind: "document", state: "active", sourceScope: "personal" } as const;
+  const navigation = prepareGraphNavigation(model, base);
+  const { folders, clusters } = navigation.options();
+  assert.deepEqual(folders.map(f => f.context_path).sort(), [".", "a", "b"]);
+  assert.ok(folders.every(f => f.context_scope === "personal" && !f.members.includes("stale")));
+  assert.deepEqual(clusters.listed.map(c => [c.label, c.knowledge]), [["p1", 1], ["p2", 1]]);
+  const a = folders.find(f => f.context_path === "a")!;
+  const b = clusters.listed.find(c => c.label === "p2")!;
+  const selected = navigation.visible({ cluster: null, folder: a.id });
+  assert.deepEqual(selected.nodes.map(node => node.id), ["alpha"]);
+  assert.deepEqual(selected.folder?.members, ["alpha", "stale"], "the selection still represents the full source folder");
+  assert.deepEqual(navigation.visible({ cluster: b.id, folder: a.id }).nodes, [], "the selected cluster limits the map, not the options");
+  assert.deepEqual(navigation.options(), { folders, clusters });
+  assert.deepEqual(navigation.visible({ cluster: null, folder: "missing" }), { nodes: [], links: [], folder: null });
+  const empty = prepareGraphNavigation(model, { ...base, sourceScope: "missing" });
+  assert.deepEqual(empty.options(), { folders: [], clusters: { listed: [], standalone: 0 } });
+  assert.deepEqual(empty.visible({ cluster: null, folder: a.id }).folder, selected.folder);
+  assert.deepEqual(empty.visible({ cluster: null, folder: a.id }).nodes, []);
 });

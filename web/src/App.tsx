@@ -8,9 +8,17 @@ import { DocumentPurpose, SubjectPurpose } from "./Purpose";
 import type { Item as MemoryItem } from "./Memory";
 import { Positions } from "./positions";
 import { nodePresentation, searchExcerpt, starColor } from "./presentation";
-import { graphUrl, isNativeOriginal, kindName, knowledge, linkName, listNodes, listTimestamp, nativeFolders, parseLocation, reconcile, relatedKnowledge, sameGraphLocation, searchResults, stateName, visibleClusterOptions, visibleGraph } from "./graph";
+import { documentReferences, graphUrl, isNativeOriginal, kindName, knowledge, linkName, listNodes, listTimestamp, parseLocation, prepareGraphNavigation, reconcile, relatedKnowledge, sameGraphLocation, searchResults, stateName } from "./graph";
 import type { Filters, GraphNode, GraphView, ListSort, Model, PositionedNode, Scope, Snapshot } from "./graph";
-const Graph = lazy(() => import("./Graph.tsx"));
+class GraphModuleError extends Error {}
+let graphModule: Promise<typeof import("./Graph.tsx")> | undefined;
+function loadGraph() {
+  return graphModule ??= import("./Graph.tsx").catch(error => {
+    graphModule = undefined;
+    throw new GraphModuleError("3D 화면 코드를 불러오지 못했습니다.", { cause: error });
+  });
+}
+const Graph = lazy(loadGraph);
 type Session = { csrf: string; areas: { id: string; label: string }[] };
 type GraphTiming = { location: ReturnType<typeof parseLocation>; responseMs: number; displayMs: number; list: boolean };
 class ApiError extends Error {
@@ -24,10 +32,10 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
   return response.json() as Promise<T>;
 }
 const message = (e: unknown) => e instanceof Error ? e.message : "요청에 실패했습니다.";
-class GraphBoundary extends Component<{ children: ReactNode; onFailure: () => void }, { failed: boolean }> {
+class GraphBoundary extends Component<{ children: ReactNode; onFailure: (error: unknown) => void }, { failed: boolean }> {
   state = { failed: false };
   static getDerivedStateFromError() { return { failed: true }; }
-  componentDidCatch() { this.props.onFailure(); }
+  componentDidCatch(error: unknown) { this.props.onFailure(error); }
   render() { return this.state.failed ? null : this.props.children; }
 }
 function SubjectDelete({ scope, id, label, csrf, disabled, onBusy, onDeleted }: { scope: Scope; id: string; label: string; csrf: string; disabled: boolean; onBusy: (value: boolean) => void; onDeleted: (ungrouped: number, documents: number) => void }) {
@@ -184,19 +192,31 @@ export default function App() {
   const selected = heldSelection ?? liveSelected;
   currentSelection.current = selected;
   const editorSourceChanged = !!heldSelection && !!data && (!liveSelected || liveSelected.context_scope !== heldSelection.context_scope || liveSelected.context_path !== heldSelection.context_path);
-  const relatedOriginals = selected && data ? relatedKnowledge(data.model, selected.id) : [];
-  const references = selected ? data?.model.links.flatMap(link => {
-    if (link.kind !== "reference") return [];
-    const outgoing = link.source === selected.id;
-    const id = outgoing ? link.target : link.target === selected.id ? link.source : null;
-    const node = data.model.nodes.find(candidate => candidate.id === id);
-    return node ? [{ node, outgoing }] : [];
-  }) ?? [] : [];
+  const selectedId = selected?.id;
+  const relatedOriginals = useMemo(() => selectedId && data ? listNodes(relatedKnowledge(data.model, selectedId)) : [], [data, selectedId]);
+  const references = useMemo(() => selectedId && data ? documentReferences(data.model, selectedId) : [], [data, selectedId]);
+  const outgoingOriginals = useMemo(() => listNodes(references.filter(item => item.outgoing).map(item => item.node)), [references]);
   const memorySeed = panel === "node" && memoryItem?.scope === route.scope && (!route.focus || memoryItem.id === route.focus) ? memoryItem : null;
   const memoryId = route.focus ?? memorySeed?.id ?? null;
-  const shown = useMemo(() => data ? visibleGraph(data.model, filters) : { nodes: [], links: [] }, [data, filters]);
+  const { kind, state, sourceScope, cluster: clusterId, folder: folderId } = filters;
+  const navigation = useMemo(() => data ? prepareGraphNavigation(data.model, { kind, state, sourceScope }) : null, [data, kind, state, sourceScope]);
+  const shown = useMemo(() => navigation?.visible({ cluster: clusterId, folder: folderId }) ?? { nodes: [], links: [], folder: null }, [navigation, clusterId, folderId]);
   const fallback = listMode || webglFailed;
-  const displayed = fallback ? route.q ? searchResults(shown.nodes, route.q) : listNodes(shown.nodes, listSort) : shown.nodes;
+  useEffect(() => {
+    if (!visible || fallback || route.q || route.focus) return;
+    // Load the default map module while session and graph data are in flight.
+    void loadGraph().catch(() => {});
+  }, [visible, fallback, route.q, route.focus]);
+  const displayed = useMemo(() => fallback ? route.q ? searchResults(shown.nodes, route.q) : listNodes(shown.nodes, listSort) : shown.nodes, [fallback, route.q, listSort, shown.nodes]);
+  const counts = useMemo(() => {
+    let documents = 0, memories = 0, parents = 0;
+    for (const node of displayed) {
+      if (node.kind === "document") documents++;
+      else if (node.kind === "memory") memories++;
+    }
+    for (const link of shown.links) if (link.kind === "parent") parents++;
+    return { documents, memories, parents, relationships: shown.links.length - parents };
+  }, [displayed, shown.links]);
   useLayoutEffect(() => {
     const legend = legendElement.current, workspace = workspaceElement.current;
     const guide = legend?.querySelector<HTMLElement>(".legend-guide"), galaxy = legend?.closest(".galaxy");
@@ -233,7 +253,22 @@ export default function App() {
     window.addEventListener("resize", measure);
     return () => { observer?.disconnect(); children.disconnect(); window.removeEventListener("resize", measure); };
   }, [legendOpen, data, fallback, view, panel, explore]);
-  const failed = useCallback(() => { setWebglFailed(true); }, []);
+  const moduleFailed = useRef(false);
+  const failed = useCallback((error?: unknown) => {
+    moduleFailed.current ||= error instanceof GraphModuleError;
+    setWebglFailed(true);
+  }, []);
+  function toggleMapView() {
+    if (!webglFailed) { setListMode(value => !value); return; }
+    if (moduleFailed.current) {
+      // React.lazy and the browser can both retain failed modules in this
+      // document. Only an explicit retry reloads it, never a failed preload.
+      if (dirtyRef.current) { setNotice("저장하지 않은 초안을 저장하거나 닫은 뒤 3D 보기를 다시 시도해 주세요."); return; }
+      window.location.reload();
+      return;
+    }
+    setWebglFailed(false); setListMode(false);
+  }
   const syncRoute = (next: typeof route, replace = false) => {
     const current = routeRef.current;
     if ((!data || loading) && next.scope === current.scope && next.q === current.q && next.focus !== current.focus) setRefresh(v => v + 1);
@@ -461,11 +496,10 @@ export default function App() {
     };
     document.addEventListener("keydown", keydown); return () => document.removeEventListener("keydown", keydown);
   }, [panel, explore, narrow, overlayExplorer, busy]);
-  const cluster = data?.model.clusters.find(c => c.id === filters.cluster);
-  const clusterOptions = useMemo(() => data ? visibleClusterOptions(data.model, filters) : { listed: [], standalone: 0 }, [data, filters]);
+  const cluster = data?.model.clusters.find(c => c.id === clusterId);
+  const { clusters: clusterOptions, folders } = useMemo(() => navigation?.options() ?? { clusters: { listed: [], standalone: 0 }, folders: [] }, [navigation]);
   const listedClusters = clusterOptions.listed;
-  const folders = useMemo(() => data ? nativeFolders(visibleGraph(data.model, { ...filters, cluster: null, folder: null }).nodes) : [], [data, filters]);
-  const folder = data && filters.folder ? nativeFolders(data.model.nodes).find(value => value.id === filters.folder) : null;
+  const { folder } = shown;
   const hasDisplayFilters = !!(route.q || filters.kind !== "all" || filters.state !== "all" || filters.cluster || filters.folder || filters.sourceScope);
   const statusMessages = <>
     {error && <p className="error" role="alert">{error} <button onClick={reload}>다시 불러오기</button></p>}
@@ -507,11 +541,11 @@ export default function App() {
         <details className="section"><summary>검색 방법</summary><p className="hint">단어를 띄어 쓰면 순서와 관계없이 모든 단어가 포함된 항목을 찾습니다. 경로와 검색 가능한 원문 내용도 함께 찾습니다. 첨부 파일은 연결된 원문 안에서 내려받습니다. 폴더 연결은 경로에서 계산하며 내용의 유사성을 뜻하지 않습니다.</p></details>
       </aside>}
       <section className="galaxy" aria-label="지식 지도" aria-busy={loading} inert={(!!panel || explore) && narrow || explore && overlayExplorer}>
-        <div className="map-toolbar"><div className="map-title"><h1>{folder ? folder.label : cluster ? cluster.label : route.q ? `“${route.q}” 검색` : "지식 지도"}</h1><p className="count-breakdown"><span>표시 중</span>{" · "}<span>문서 {data ? displayed.filter(n => n.kind === "document").length : "—"}</span>{" · "}<span>기록 {data ? displayed.filter(n => n.kind === "memory").length : "—"}</span>{" · "}<span>관계 {data ? shown.links.filter(link => link.kind !== "parent").length : "—"}</span>{showFolders && data && <>{" · "}<span>부모·소속 {shown.links.filter(link => link.kind === "parent").length}</span></>}</p></div>
+        <div className="map-toolbar"><div className="map-title"><h1>{folder ? folder.label : cluster ? cluster.label : route.q ? `“${route.q}” 검색` : "지식 지도"}</h1><p className="count-breakdown"><span>표시 중</span>{" · "}<span>문서 {data ? counts.documents : "—"}</span>{" · "}<span>기록 {data ? counts.memories : "—"}</span>{" · "}<span>관계 {data ? counts.relationships : "—"}</span>{showFolders && data && <>{" · "}<span>부모·소속 {counts.parents}</span></>}</p></div>
           <div className="map-actions">
             {fallback && !route.q && <label className="list-sort">표시 항목 정렬<select aria-label="표시 항목 정렬" value={listSort} disabled={busy} onChange={event => setListSort(event.target.value as ListSort)}><option value="updated">최근 수정순</option><option value="created">최근 추가순</option><option value="name">이름순</option></select></label>}
             <div className="map-action-buttons"><button ref={filterButton} className="explorer-toggle" disabled={busy} aria-expanded={explore} aria-controls={explore ? "knowledge-explorer" : undefined} title={explore ? "탐색 사이드바 닫기" : "탐색 사이드바 열기"} onClick={() => explore ? closeExplorer() : setExplore(true)}><svg aria-hidden="true" viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="1" /><path d="M6 3v10" /></svg>필터·묶음</button>
-            <button disabled={busy} onClick={() => { if (webglFailed) { setWebglFailed(false); setListMode(false); } else setListMode(v => !v); }}>{fallback ? "3D 보기" : "목록 보기"}</button>
+            <button disabled={busy} onClick={toggleMapView}>{fallback ? "3D 보기" : "목록 보기"}</button>
             <details className="view-options"><summary>보기 설정<svg aria-hidden="true" viewBox="0 0 16 16"><path d="m4 6 4 4 4-4" /></svg></summary><div>
               <label>묶음 기준<select aria-label="묶음 기준" value={view} disabled={busy} onChange={event => changeView(event.target.value as GraphView)}><option value="purpose">목적</option><option value="relationships">관계</option></select></label>
               {!fallback && <label><input type="checkbox" checked={allConnections} onChange={event => setAllConnections(event.target.checked)} /> 연결선 모두 보기</label>}
@@ -583,10 +617,13 @@ export default function App() {
         {editorSourceChanged && <p className="notice" role="status">지도에서 편집 중인 자료를 같은 위치로 확인하지 못했습니다. 초안은 유지했습니다. 원문을 다시 확인하거나 초안을 복사한 뒤 이동하세요.</p>}
         {panel === "manage" ? <><Memory visible={visible} managing key={`${route.scope}:manage:${panelEpoch}`} scope={route.scope} csrf={session.csrf} request={request} selectedId={null} onDirtyChange={updateMemoryDirty} onBusy={updateBusy} onCommit={changed} onNavigate={choose} onSubjectsChange={() => setRefresh(v => v + 1)} /><SyncPanel key={panelEpoch} visible={visible} /></> : !selected && !memorySeed ? <p className="empty">선택한 자료를 불러오는 중…</p> : <>
           {selected?.changed && <p className="notice">이전 조회 이후 기록이나 관계가 변경되었습니다.</p>}
-          {selected?.kind === "document" ? isNativeOriginal(selected) ? <OriginalDetail key={`${selected.id}:${panelEpoch}`} scope={selected.context_scope!} path={selected.context_path!} fragment={route.fragment} request={request} related={listNodes(relatedOriginals)} references={listNodes(references.filter(item => item.outgoing).map(item => item.node))} onNavigate={choose} csrf={session.csrf} onBusy={updateBusy} onChange={() => setRefresh(v => v + 1)} onDirtyChange={updateDirty} /> : <Documents visible={visible} managing={managing} key={`${route.scope}:${selected.id}:${panelEpoch}`} scope={route.scope} id={selected.id} csrf={session.csrf} allAreas={session.areas} request={request} onBusy={updateBusy} onChange={() => setRefresh(v => v + 1)} onNavigate={choose} contextScope={selected.context_scope} contextPath={selected.context_path} onDirtyChange={updateDirty} /> : selected?.kind === "memory" || memorySeed ? <Memory latestNode={selected} visible={visible} managing={managing} initialItem={memorySeed} key={`${route.scope}:${memoryId}:${panelEpoch}`} scope={route.scope} csrf={session.csrf} request={request} selectedId={memoryId} onDirtyChange={updateMemoryDirty} onBusy={updateBusy} onCommit={changed} onRecordRefresh={memoryRefreshed} onNavigate={choose} onSubjectsChange={() => setRefresh(v => v + 1)} /> : selected && <><div className="marker-overview"><h2>{selected.label}</h2><button onClick={() => fitView(selected.cluster)}>이 묶음 보기</button></div>{selected.kind === "subject" && <SubjectPurpose key={`${route.scope}:${selected.id}:${panelEpoch}:definition`} node={selected} scope={route.scope} csrf={session.csrf} request={request} visible={visible} disabled={busy} onBusy={updatePurposeBusy} onDirtyChange={updatePurposeDirty} onChange={() => setRefresh(v => v + 1)} />}{selected.kind === "subject" && <SubjectDelete key={selected.id} scope={route.scope} id={selected.id} label={selected.label} csrf={session.csrf} disabled={busy} onBusy={updateBusy} onDeleted={subjectDeleted} />}{data && <MarkerConnections model={data.model} selected={selected} disabled={busy} onSelect={choose} />}</>}
+          {selected?.kind === "document" ? isNativeOriginal(selected) ? <OriginalDetail key={`${selected.id}:${panelEpoch}`} scope={selected.context_scope!} path={selected.context_path!} fragment={route.fragment} request={request} related={relatedOriginals} references={outgoingOriginals} onNavigate={choose} csrf={session.csrf} onBusy={updateBusy} onChange={() => setRefresh(v => v + 1)} onDirtyChange={updateDirty} /> : <Documents visible={visible} managing={managing} key={`${route.scope}:${selected.id}:${panelEpoch}`} scope={route.scope} id={selected.id} csrf={session.csrf} allAreas={session.areas} request={request} onBusy={updateBusy} onChange={() => setRefresh(v => v + 1)} onNavigate={choose} contextScope={selected.context_scope} contextPath={selected.context_path} onDirtyChange={updateDirty} /> : selected?.kind === "memory" || memorySeed ? <Memory latestNode={selected} visible={visible} managing={managing} initialItem={memorySeed} key={`${route.scope}:${memoryId}:${panelEpoch}`} scope={route.scope} csrf={session.csrf} request={request} selectedId={memoryId} onDirtyChange={updateMemoryDirty} onBusy={updateBusy} onCommit={changed} onRecordRefresh={memoryRefreshed} onNavigate={choose} onSubjectsChange={() => setRefresh(v => v + 1)} /> : selected && <><div className="marker-overview"><h2>{selected.label}</h2><button onClick={() => fitView(selected.cluster)}>이 묶음 보기</button></div>{selected.kind === "subject" && <SubjectPurpose key={`${route.scope}:${selected.id}:${panelEpoch}:definition`} node={selected} scope={route.scope} csrf={session.csrf} request={request} visible={visible} disabled={busy} onBusy={updatePurposeBusy} onDirtyChange={updatePurposeDirty} onChange={() => setRefresh(v => v + 1)} />}{selected.kind === "subject" && <SubjectDelete key={selected.id} scope={route.scope} id={selected.id} label={selected.label} csrf={session.csrf} disabled={busy} onBusy={updateBusy} onDeleted={subjectDeleted} />}{data && <MarkerConnections model={data.model} selected={selected} disabled={busy} onSelect={choose} />}</>}
           {selected?.kind === "document" && <details key={`${selected.id}:${panelEpoch}:context`} ref={documentContext} className="section document-context"><summary><span className="summary-terms"><span>목적 소속: {selected.subject_name ?? "미분류"}</span>{references.length > 0 && <span className="summary-count">원문 링크 {references.length}개</span>}</span></summary>
             <DocumentPurpose key={`${route.scope}:${selected.id}:${panelEpoch}:purpose`} node={selected} scope={route.scope} csrf={session.csrf} request={request} visible={visible} disabled={busy} onBusy={updatePurposeBusy} onDirtyChange={updatePurposeDirty} onChange={() => setRefresh(v => v + 1)} />
-            {references.length > 0 && <details className="section source-references"><summary>원문 링크 · {references.length}개</summary><p className="hint">현재 조회된 자료 사이의 본문 링크입니다. 같은 목적이나 주장의 근거를 뜻하지 않습니다.</p><div className="compact-list">{references.map(({ node, outgoing }) => <button key={`${outgoing}:${node.id}`} disabled={busy} onClick={() => choose(node.id)}><span>{outgoing ? "원문 링크 →" : "← 이 원문을 참조한 자료"}</span><strong>{nodePresentation(node).title}</strong>{nodePresentation(node).subtitle && <small>{nodePresentation(node).subtitle}</small>}</button>)}</div></details>}
+            {references.length > 0 && <details className="section source-references"><summary>원문 링크 · {references.length}개</summary><p className="hint">현재 조회된 자료 사이의 본문 링크입니다. 같은 목적이나 주장의 근거를 뜻하지 않습니다.</p><div className="compact-list">{references.map(({ node, outgoing }) => {
+              const { title, subtitle } = nodePresentation(node);
+              return <button key={`${outgoing}:${node.id}`} disabled={busy} onClick={() => choose(node.id)}><span>{outgoing ? "원문 링크 →" : "← 이 원문을 참조한 자료"}</span><strong>{title}</strong>{subtitle && <small>{subtitle}</small>}</button>;
+            })}</div></details>}
           </details>}
           {managing && <p className="section node-permalink"><a href={graphUrl(route.scope, route.q, route.focus, route.fragment)}>이 자료 링크</a></p>}
         </>}

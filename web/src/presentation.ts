@@ -162,15 +162,23 @@ export function visibleLabels(candidates: ProjectedLabel[], width: number, heigh
     if (!column) { column = new Map(); starCells.set(x, column); }
     const bucket = column.get(y) ?? []; bucket.push(star); column.set(y, bucket);
   }
+  const starReach = largestStar + 4;
   const hitsStar = (box: LabelBox) => {
-    const reach = largestStar + 4;
-    for (let x = Math.floor((box.left - reach) / 64); x <= Math.floor((box.right + reach) / 64); x++)
-      for (let y = Math.floor((box.top - reach) / 64); y <= Math.floor((box.bottom + reach) / 64); y++)
-        if (starsAt(x, y).some(star => {
-          if (star.id === box.id) return false;
-          const dx = star.x - Math.max(box.left, Math.min(box.right, star.x)), dy = star.y - Math.max(box.top, Math.min(box.bottom, star.y)), radius = star.radius + 4;
-          return Math.abs(dx) <= radius && Math.abs(dy) <= radius && Math.hypot(dx, dy) < radius;
-        })) return true;
+    const { left, right, top, bottom, id } = box;
+    const xEnd = Math.floor((right + starReach) / 64), yEnd = Math.floor((bottom + starReach) / 64);
+    for (let x = Math.floor((left - starReach) / 64); x <= xEnd; x++) {
+      const column = starCells.get(x);
+      if (!column) continue;
+      for (let y = Math.floor((top - starReach) / 64); y <= yEnd; y++) {
+        const cell = column.get(y);
+        if (!cell) continue;
+        for (const star of cell) {
+          if (star.id === id) continue;
+          const dx = star.x - Math.max(left, Math.min(right, star.x)), dy = star.y - Math.max(top, Math.min(bottom, star.y)), radius = star.radius + 4;
+          if (Math.abs(dx) <= radius && Math.abs(dy) <= radius && Math.hypot(dx, dy) < radius) return true;
+        }
+      }
+    }
     return false;
   };
   const clear = (box: LabelBox) => inBounds(box) &&
@@ -190,16 +198,36 @@ export function visibleLabels(candidates: ProjectedLabel[], width: number, heigh
     return lines;
   };
   const passesStar = (line: LabelLeader, id: string) => {
-    const reach = largestStar + 4;
-    const dx = line.x2 - line.x1, dy = line.y2 - line.y1, denominator = Math.max(.001, dx * dx + dy * dy);
-    for (let x = Math.floor((Math.min(line.x1, line.x2) - reach) / 64); x <= Math.floor((Math.max(line.x1, line.x2) + reach) / 64); x++)
-      for (let y = Math.floor((Math.min(line.y1, line.y2) - reach) / 64); y <= Math.floor((Math.max(line.y1, line.y2) + reach) / 64); y++)
-        for (const star of starsAt(x, y)) {
+    const { x1, x2, y1, y2 } = line, dx = x2 - x1, dy = y2 - y1;
+    const denominator = Math.max(.001, dx * dx + dy * dy);
+    const xEnd = Math.floor((Math.max(x1, x2) + starReach) / 64);
+    const lowY = Math.min(y1, y2), highY = Math.max(y1, y2);
+    for (let x = Math.floor((Math.min(x1, x2) - starReach) / 64); x <= xEnd; x++) {
+      const column = starCells.get(x);
+      if (!column) continue;
+      // A colliding star's nearest point on the segment must be within
+      // starReach of this column. Skip rows outside that strip; retain
+      // the original exact collision test and traversal order within it.
+      let fromY = lowY, toY = highY;
+      if (Math.abs(dx) > 1e-6) {
+        const atLeft = Math.max(0, Math.min(1, (x * 64 - starReach - x1) / dx));
+        const atRight = Math.max(0, Math.min(1, ((x + 1) * 64 + starReach - x1) / dx));
+        const start = y1 + atLeft * dy, end = y1 + atRight * dy;
+        fromY = Math.min(start, end) - .000001;
+        toY = Math.max(start, end) + .000001;
+      }
+      const yEnd = Math.floor((toY + starReach) / 64);
+      for (let y = Math.floor((fromY - starReach) / 64); y <= yEnd; y++) {
+        const cell = column.get(y);
+        if (!cell) continue;
+        for (const star of cell) {
           if (star.id === id) continue;
-          const t = Math.max(0, Math.min(1, ((star.x - line.x1) * dx + (star.y - line.y1) * dy) / denominator));
-          const sx = star.x - line.x1 - t * dx, sy = star.y - line.y1 - t * dy, radius = star.radius + 3;
+          const t = Math.max(0, Math.min(1, ((star.x - x1) * dx + (star.y - y1) * dy) / denominator));
+          const sx = star.x - x1 - t * dx, sy = star.y - y1 - t * dy, radius = star.radius + 3;
           if (Math.abs(sx) <= radius && Math.abs(sy) <= radius && Math.hypot(sx, sy) < radius) return true;
         }
+      }
+    }
     return false;
   };
   // Elbow alternatives share segments, even when their complete routes differ.
@@ -479,6 +507,20 @@ export function visibleLabels(candidates: ProjectedLabel[], width: number, heigh
         }
       };
       fallback = { boxes: [], viable: [], next: next() }; fallbackPositions.set(node, fallback);
+    }
+    // Ordinary titles cannot retry with an elbow. After the route budget
+    // is exhausted, any new straight search is also one-off. Avoid filling
+    // projection-wide Maps with pockets this search never reads again.
+    if (!allowTurn && !fallback.boxes.length &&
+      (remainingRoutePaths <= 0 || !node.summary && !environment.starTitles?.exempt?.has(node.id))) {
+      fallbackPositions.delete(node);
+      for (const box of fallback.next) {
+        if (!clear(box) || !usable(box)) continue;
+        const line = labelLeader(byId.get(box.id)!, box);
+        if (line && passesStar(line, node.id)) continue;
+        if (fitsTogether(box, placed)) return box;
+      }
+      return;
     }
     for (let index = 0; ; index++) {
       if (allowTurn && remainingRoutePaths <= 0) break;
