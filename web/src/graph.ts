@@ -53,13 +53,14 @@ export function listTimestamp(node: GraphNode, sort: ListSort): number | null {
 }
 /** Display sorting never mutates the graph model or its layout order. */
 export function listNodes<T extends GraphNode>(nodes: readonly T[], sort: ListSort = "updated"): T[] {
-  const timestamp = (node: GraphNode) => listTimestamp(node, sort) ?? -Infinity;
-  return [...nodes].sort((a, b) => {
-    const group = Number(knowledge(b)) - Number(knowledge(a));
-    const time = sort !== "name" && knowledge(a) && knowledge(b) ? timestamp(b) - timestamp(a) : 0;
-    const left = nodePresentation(a), right = nodePresentation(b);
-    return group || time || compareNames(left.title, right.title) || compareNames(left.subtitle, right.subtitle) || compare(a.id, b.id);
-  });
+  return nodes.map(node => {
+    const isKnowledge = knowledge(node);
+    return { node, group: Number(isKnowledge),
+      at: sort !== "name" && isKnowledge ? listTimestamp(node, sort) ?? -Infinity : 0,
+      ...nodePresentation(node) };
+  }).sort((a, b) => b.group - a.group || b.at - a.at ||
+    compareNames(a.title, b.title) || compareNames(a.subtitle, b.subtitle) || compare(a.node.id, b.node.id))
+    .map(entry => entry.node);
 }
 export const knowledge = (n: GraphNode) => n.kind === "document" || n.kind === "memory";
 /** Material links and classification membership have different reading roles. */
@@ -73,6 +74,22 @@ export function relatedKnowledge(model: { nodes: readonly GraphNode[]; links: re
     if (node && node.id !== selected && knowledge(node)) related.set(node.id, node);
   }
   return [...related.values()];
+}
+/** Show each target once per direction, without changing the source graph. */
+export function documentReferences(model: Pick<Model, "nodes" | "links">, selected: string) {
+  const byId = new Map(model.nodes.map(node => [node.id, node]));
+  const seen = { incoming: new Set<string>(), outgoing: new Set<string>() };
+  const results: { node: PositionedNode; outgoing: boolean }[] = [];
+  for (const link of model.links) {
+    if (link.kind !== "reference") continue;
+    const outgoing = link.source === selected;
+    const target = outgoing ? link.target : link.target === selected ? link.source : undefined;
+    const direction = outgoing ? seen.outgoing : seen.incoming;
+    if (target === undefined || direction.has(target)) continue;
+    const node = byId.get(target);
+    if (node) { direction.add(target); results.push({ node, outgoing }); }
+  }
+  return results;
 }
 export const isNativeOriginal = (n: GraphNode) => n.kind === "document" && !!n.context_scope && !!n.context_path;
 export function active(n: GraphNode): boolean {
@@ -295,26 +312,39 @@ export function diagramLinks(model: Pick<Model, "view" | "links" | "nodes">): Gr
     ((link.kind === "related" || link.kind === "reference" || link.kind === "evidence") &&
       !!purposes.get(link.source) && purposes.get(link.source) === purposes.get(link.target)));
 }
-export function visibleGraph(model: Model, filters: Filters): { nodes: PositionedNode[]; links: GraphLink[] } {
-  const folder = filters.folder ? nativeFolders(model.nodes).find(node => node.id === filters.folder) : null;
-  const nodes = model.nodes.filter(n => (!filters.cluster || n.cluster === filters.cluster) &&
-    (!filters.folder || !!folder && n.context_scope === folder.context_scope && !!n.context_path &&
-      (folder.context_path === "." || n.context_path === folder.context_path || n.context_path.startsWith(`${folder.context_path}/`))) &&
-    (!filters.sourceScope || n.context_scope === filters.sourceScope) &&
+type BrowseFilters = Pick<Filters, "kind" | "state" | "sourceScope">;
+type GraphTarget = Pick<Filters, "cluster" | "folder">;
+/** One snapshot and base filter feed both map selection and independent explorer options. */
+export function prepareGraphNavigation(model: Model, filters: BrowseFilters) {
+  const available = model.nodes.filter(n => (!filters.sourceScope || n.context_scope === filters.sourceScope) &&
     (filters.kind === "all" || (filters.kind === "knowledge" ? knowledge(n) : n.kind === filters.kind)) &&
     (filters.state === "all" || (filters.state === "active" ? active(n) : filters.state === "attention" ? knowledge(n) && !active(n) : n.status === filters.state)));
-  const ids = new Set(nodes.map(n => n.id));
-  return { nodes, links: diagramLinks(model).filter(l => ids.has(l.source) && ids.has(l.target)) };
+  let sourceFolders: Folder[] | undefined, projectedLinks: GraphLink[] | undefined;
+  const allFolders = () => sourceFolders ??= nativeFolders(model.nodes);
+  return {
+    visible(target: GraphTarget) {
+      // A selected folder keeps its identity when the base filters hide every member.
+      const folder = target.folder ? allFolders().find(node => node.id === target.folder) ?? null : null;
+      const nodes = !target.cluster && !target.folder ? available : available.filter(n => (!target.cluster || n.cluster === target.cluster) &&
+        (!target.folder || !!folder && n.context_scope === folder.context_scope && !!n.context_path &&
+          (folder.context_path === "." || n.context_path === folder.context_path || n.context_path.startsWith(`${folder.context_path}/`))));
+      const ids = new Set(nodes.map(n => n.id));
+      return { nodes, links: (projectedLinks ??= diagramLinks(model)).filter(l => ids.has(l.source) && ids.has(l.target)), folder };
+    },
+    options() {
+      const byId = new Map(available.map(node => [node.id, node]));
+      const present = model.clusters.filter(cluster => !cluster.id.startsWith("folder:")).flatMap(cluster => {
+        const members = cluster.members.filter(id => byId.has(id));
+        return members.length ? [{ ...cluster, members, knowledge: members.filter(id => knowledge(byId.get(id)!)).length }] : [];
+      });
+      const listed = present.filter(cluster => cluster.purpose || cluster.members.length > 1).sort((a, b) => compareNames(a.label, b.label) || compare(a.id, b.id));
+      const folders = available.length === model.nodes.length ? allFolders() : nativeFolders(available);
+      return { clusters: { listed, standalone: present.length - listed.length }, folders };
+    },
+  };
 }
-export function visibleClusterOptions(model: Model, filters: Filters): { listed: Cluster[]; standalone: number } {
-  const visible = new Set(visibleGraph(model, { ...filters, cluster: null, folder: null }).nodes.map(node => node.id));
-  const nodes = new Map(model.nodes.map(node => [node.id, node]));
-  const present = model.clusters.filter(cluster => !cluster.id.startsWith("folder:")).flatMap(cluster => {
-    const members = cluster.members.filter(id => visible.has(id));
-    return members.length ? [{ ...cluster, members, knowledge: members.filter(id => knowledge(nodes.get(id)!)).length }] : [];
-  });
-  const listed = present.filter(cluster => cluster.purpose || cluster.members.length > 1).sort((a, b) => compareNames(a.label, b.label) || compare(a.id, b.id));
-  return { listed, standalone: present.length - listed.length };
+export function visibleGraph(model: Model, filters: Filters) {
+  return prepareGraphNavigation(model, filters).visible(filters);
 }
 /** Summarize only components whose hub cannot fit its neighbors in two compact rings. */
 export function denseConstellationCores(nodes: readonly (GraphNode & { cluster?: string; relationshipCluster?: string })[], links: readonly GraphLink[], threshold = 18) {
@@ -431,11 +461,10 @@ export function searchResults<T extends GraphNode>(nodes: T[], query: string): T
     const depth = node.kind === "document" ? node.label.split(/[\\/]/).length : 0;
     return [match, node.kind === "document" || node.kind === "memory" ? 0 : 1, depth, stem.length] as const;
   };
-  return nodes.filter(node => node.search_match !== false).sort((a, b) => {
-    const left = score(a), right = score(b);
-    for (let i = 0; i < left.length; i++) if (left[i] !== right[i]) return left[i] - right[i];
-    return compare(a.id, b.id);
-  });
+  return nodes.filter(node => node.search_match !== false).map(node => ({ node, rank: score(node) })).sort((a, b) => {
+    for (let i = 0; i < a.rank.length; i++) if (a.rank[i] !== b.rank[i]) return a.rank[i] - b.rank[i];
+    return compare(a.node.id, b.node.id);
+  }).map(entry => entry.node);
 }
 export function parseLocation(search: string, hash = ""): { scope: Scope; q: string; focus: string | null; fragment?: string } {
   const params = new URLSearchParams(search);

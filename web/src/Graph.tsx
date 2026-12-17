@@ -1075,7 +1075,7 @@ export default function Graph({ positions, snapshot, nodes, links, selected, fil
       } finally { for (const element of pool) element.remove(); }
     }
     let lastProjection = "", lastPositions = -1, refreshLabels = true;
-    let previousLabels = new Map<string, ReturnType<typeof visibleLabels>[number]>();
+    let lastScene: { node: PositionedNode; x: number; y: number; z: number }[] = [];
     const chrome = () => {
       const origin = layer.getBoundingClientRect();
       return [...(container.current?.closest(".map-workspace")?.querySelectorAll<HTMLElement>(".map-sidebar, .graph-minimap, .graph-core-actions, .graph-core-close, .graph-instructions, .graph-group-navigation.with-keys, .graph-group-target.core-name, .graph-group-target:focus") ?? [])]
@@ -1252,10 +1252,16 @@ export default function Graph({ positions, snapshot, nodes, links, selected, fil
         renderedNodes.push({ node, x: matrix[12], y: matrix[13], z: matrix[14] });
       });
       const obstacles = chrome();
-      const actual = renderedNodes.map(value => `${value.node.id}:${value.x},${value.y},${value.z}`).join("|");
-      const key = `${actual}|${size.width}:${size.height}|${camera.matrixWorld.elements.join(",")}|${camera.projectionMatrix.elements.join(",")}|${hoveredId.current}|${focusedSummary}|${dragged.current}|${positions.revision}|${JSON.stringify(obstacles)}`;
-      if (key !== lastProjection) {
+      const key = `${size.width}:${size.height}|${camera.matrixWorld.elements.join(",")}|${camera.projectionMatrix.elements.join(",")}|${hoveredId.current}|${focusedSummary}|${dragged.current}|${positions.revision}|${JSON.stringify(obstacles)}`;
+      // The drawn stars can change even when the camera and model revision
+      // don't. Compare the ordered snapshot without serializing every point.
+      const equal = (a: number, b: number) => a === b || Number.isNaN(a) && Number.isNaN(b);
+      if (key !== lastProjection || renderedNodes.length !== lastScene.length || renderedNodes.some((value, index) => {
+        const prior = lastScene[index];
+        return value.node.id !== prior.node.id || !equal(value.x, prior.x) || !equal(value.y, prior.y) || !equal(value.z, prior.z);
+      })) {
         lastProjection = key;
+        lastScene = renderedNodes;
         const candidates = renderedNodes.map(({ node, x, y, z }) => {
           projected.set(x, y, z).applyMatrix4(camera.matrixWorldInverse);
           const namedGroup = node.kind === "subject" || node.kind === "folder";
@@ -1301,12 +1307,11 @@ export default function Graph({ positions, snapshot, nodes, links, selected, fil
         const priorityId = focusedSummary ?? dragged.current ?? selected;
         // An opened group or revealed nearby stars show their own titles; other star titles wait.
         const starTitles = opened ? { limit: 0, exempt: opened, reach: readingMembers ? showAllCore ? 38 : 84 : undefined } : { limit: MAX_RESTING_STAR_LABELS };
-        const environment = { stars: readingMembers ? candidates.filter(node => readingMembers.has(node.id) || node.id === activeExpandedCore) : candidates, obstacles: [...obstacles, ...markerBoxes], previous: previousLabels, starTitles, restingSummaryGap: size.width <= 700 ? 40 : undefined };
+        const environment = { stars: readingMembers ? candidates.filter(node => readingMembers.has(node.id) || node.id === activeExpandedCore) : candidates, obstacles: [...obstacles, ...markerBoxes], starTitles, restingSummaryGap: size.width <= 700 ? 40 : undefined };
         let visible = visibleLabels(labelCandidates, size.width, size.height, priorityId, hoveredId.current, environment);
         // Expanded metadata must not make an already usable keyboard target disappear.
         const compactFallback = new Set(labelCandidates.filter(node => node.id === priorityId && !visible.some(box => box.id === node.id)).map(node => node.id));
         if (compactFallback.size) visible = visibleLabels(labelCandidates.map(node => compactFallback.has(node.id) ? { ...node, ...dimensions.get(node.id)!.compact } : node), size.width, size.height, priorityId, hoveredId.current, environment);
-        previousLabels = new Map(visible.map(box => [box.id, box]));
         const remaining = new Map(visible.map(box => [box.id, box]));
         const assigned = new Map<HTMLElement, (typeof visible)[number]>();
         for (const element of elements) {
